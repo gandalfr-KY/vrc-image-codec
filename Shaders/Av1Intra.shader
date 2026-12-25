@@ -350,29 +350,12 @@ float4 decodedCell(int2 xy,int cell){
  int index=_StateRows*1024+packet*(2+SampleCount()/4)+cell;
  return (xy.x&4)==0?CodecCell(_EvenPackets,index):CodecCell(_OddPackets,index);
 }
+int2 directionStats(int2 xy,bool general);
 float4 cdefDirection(v2f_img input):SV_Target{
  int2 xy=min((int2)(input.uv*_PhotoSize.zw),(int2)_PhotoSize.zw-1);int block=xy.y*(int)_PhotoSize.z+xy.x;
  if(decodedCell(xy,0).w!=0)return float4(0,0,0,1);
- int partial[120],cost[8];[loop]for(int k=0;k<120;k++)partial[k]=0;[unroll]for(int k=0;k<8;k++)cost[k]=0;
- static const int divisor[9]={0,840,420,280,210,168,140,120,105};
- [loop]for(int r=0;r<8;r++){[loop]for(int c=0;c<8;c++){
-  int x=rawAt(block,r*8+c)-128;
-  partial[r+c]+=x;partial[15+r+c/2]+=x;partial[30+r]+=x;partial[45+3+r-c/2]+=x;
-  partial[60+7+r-c]+=x;partial[75+3-r/2+c]+=x;partial[90+c]+=x;partial[105+r/2+c]+=x;
- }}
- [unroll]for(int k=0;k<8;k++){cost[2]+=partial[30+k]*partial[30+k];cost[6]+=partial[90+k]*partial[90+k];}
- cost[2]*=105;cost[6]*=105;
- [unroll]for(int k=0;k<7;k++){
-  cost[0]+=(partial[k]*partial[k]+partial[14-k]*partial[14-k])*divisor[k+1];
-  cost[4]+=(partial[60+k]*partial[60+k]+partial[74-k]*partial[74-k])*divisor[k+1];
- }
- cost[0]+=partial[7]*partial[7]*105;cost[4]+=partial[67]*partial[67]*105;
- [unroll]for(int d=1;d<8;d+=2){
-  [unroll]for(int k=0;k<5;k++)cost[d]+=partial[d*15+3+k]*partial[d*15+3+k];cost[d]*=105;
-  [unroll]for(int k=0;k<3;k++)cost[d]+=(partial[d*15+k]*partial[d*15+k]+partial[d*15+10-k]*partial[d*15+10-k])*divisor[2*k+2];
- }
- int best=0;[unroll]for(int d=1;d<8;d++)if(cost[d]>cost[best])best=d;
- int variance=(cost[best]-cost[(best+4)&7])>>10;
+ int2 stats=directionStats(xy,false);
+ int best=stats.x,variance=stats.y;
  int strength=variance==0?0:(6*(4+(variance>>6?min(firstbithigh(variance>>6),12):0))+8)>>4;
  return float4(best,strength,1,255)/255.;
 }
@@ -559,12 +542,229 @@ int filteredLuma(int2 pixel,int block,int local){
   float readIntra(int2 p,int plane){
    return round(255*_IntraSamples.Load(int3(p.x>>2,p.y+plane*(int)_IntraSize.y,0))[p.x&3]);
   }
+  // Each filter pass uses the same vertically stacked 8-bit planes as the Udon staging buffer.
+  Texture2D<float4> _IntraBlocks, _Deblocked, _CdefOutput, _UnitParams, _Filtered;
+  float4 _Levels, _FilterParams, _Strengths0, _Strengths1, _Strengths2, _Strengths3;
+  int _Axis;
+  int2 planeShift(int plane){return plane==0?int2(0,0):(int2)_IntraSize.zw;}
+  int2 packedPoint(int2 p,int plane){return p+int2(0,plane*(int)_IntraSize.y);}
+  int4 blockInfo(int2 p,int plane){
+   return (int4)round(255*_IntraBlocks.Load(int3(packedPoint(p,plane)>>2,0)));
+  }
+  bool unpackPoint(int2 a,out int plane,out int2 p,out int2 size){
+   plane=a.y/(int)_IntraSize.y;
+   p=a-int2(0,plane*(int)_IntraSize.y);
+   size=(int2)_IntraSize.xy>>max(planeShift(plane),0);
+   return (plane==0||_IntraSize.z>=0)&&all(p<size);
+  }
+  int planeAt(Texture2D<float4> image,int2 p,int plane){
+   return (int)round(image.Load(int3(packedPoint(p,plane),0)).r*255);
+  }
+  int edgeSample(int2 p,int plane){
+   return _Axis==0?readIntra(p,plane):planeAt(_MainTex,p,plane);
+  }
+  int deblock(int2 p,int plane,int2 size){
+   int value=edgeSample(p,plane);
+   int level=(int)_Levels[plane==0?_Axis:plane+1];
+   if(level==0)return value;
+   int2 axis=_Axis==0?int2(1,0):int2(0,1);
+   int span=blockInfo(p,plane)[_Axis+2];
+   int off=p[_Axis]&(span-1);
+   if(off>=span/2)off-=span;
+   int2 q=p-axis*off;
+   if(q[_Axis]<=0||q[_Axis]>=size[_Axis]||off< -6||off>5)return value;
+   int n=min(blockInfo(q-axis,plane)[_Axis+2],blockInfo(q,plane)[_Axis+2]);
+   int radius=n<=4?1:plane!=0?2:n<=8?3:6;
+   int sharp=(int)_FilterParams.x;
+   int lim=sharp==0?level:max(1,min(9-sharp,level>>(sharp>4?2:1)));
+   int a[14];
+   [unroll]for(int j=0;j<14;j++){
+    int k=clamp(j-7,-radius-1,radius);
+    a[j]=edgeSample(clamp(q+axis*k,0,size-1),plane);
+   }
+   int p0=a[6],p1=a[5],q0=a[7],q1=a[8];
+   if(2*abs(p0-q0)+abs(p1-q1)/2>2*(level+2)+lim)return value;
+   int variance=max(abs(p1-p0),abs(q1-q0));
+   bool flat=radius>1&&variance<=1,wide=radius==6;
+   [unroll]for(int j=1;j<=6;j++){
+    if(j<=min(radius,3)&&(abs(a[6-j]-a[7-j])>lim||abs(a[7+j]-a[6+j])>lim))return value;
+    if(abs(a[6-j]-p0)>1||abs(a[7+j]-q0)>1){
+     if(j<=3)flat=false;
+     wide=false;
+    }
+   }
+   if(flat){
+    int r=wide?6:min(radius,3);
+    if(off< -r||off>=r)return value;
+    int sum=0;
+    [loop]for(int j=-r;j<=r;j++){
+     int weight=1+(abs(j)<=(r==3?0:1)?1:0);
+     sum+=weight*a[7+clamp(off+j,-r-1,r)];
+    }
+    return wide?(sum+8)>>4:(sum+4)>>3;
+   }
+   bool hev=variance>(level>>4);
+   int f=clamp((hev?clamp(p1-q1,-128,127):0)+3*(q0-p0),-128,127);
+   int f1=min(127,f+4)>>3,f2=min(127,f+3)>>3,outer=hev?0:(f1+1)>>1;
+   return clamp(value+(off==-2?outer:off==-1?f2:off==0?-f1:off==1?-outer:0),0,255);
+  }
+  float4 intraDeblock(v2f_img i):SV_Target{
+   int plane;int2 p,size;
+   if(!unpackPoint((int2)i.pos.xy,plane,p,size))return 0;
+   return deblock(p,plane,size)/255.;
+  }
+  int2 directionStats(int2 xy,bool general){
+   int block=xy.y*(int)_PhotoSize.z+xy.x;
+ int partial[120],cost[8];[loop]for(int k=0;k<120;k++)partial[k]=0;[unroll]for(int k=0;k<8;k++)cost[k]=0;
+ static const int divisor[9]={0,840,420,280,210,168,140,120,105};
+ [loop]for(int r=0;r<8;r++){[loop]for(int c=0;c<8;c++){
+  int x=(general?planeAt(_Deblocked,xy*8+int2(c,r),0):rawAt(block,r*8+c))-128;
+  partial[r+c]+=x;partial[15+r+c/2]+=x;partial[30+r]+=x;partial[45+3+r-c/2]+=x;
+  partial[60+7+r-c]+=x;partial[75+3-r/2+c]+=x;partial[90+c]+=x;partial[105+r/2+c]+=x;
+ }}
+ [unroll]for(int k=0;k<8;k++){cost[2]+=partial[30+k]*partial[30+k];cost[6]+=partial[90+k]*partial[90+k];}
+ cost[2]*=105;cost[6]*=105;
+ [unroll]for(int k=0;k<7;k++){
+  cost[0]+=(partial[k]*partial[k]+partial[14-k]*partial[14-k])*divisor[k+1];
+  cost[4]+=(partial[60+k]*partial[60+k]+partial[74-k]*partial[74-k])*divisor[k+1];
+ }
+ cost[0]+=partial[7]*partial[7]*105;cost[4]+=partial[67]*partial[67]*105;
+ [unroll]for(int d=1;d<8;d+=2){
+  [unroll]for(int k=0;k<5;k++)cost[d]+=partial[d*15+3+k]*partial[d*15+3+k];cost[d]*=105;
+  [unroll]for(int k=0;k<3;k++)cost[d]+=(partial[d*15+k]*partial[d*15+k]+partial[d*15+10-k]*partial[d*15+10-k])*divisor[2*k+2];
+ }
+ int best=0;[unroll]for(int d=1;d<8;d++)if(cost[d]>cost[best])best=d;
+ int variance=(cost[best]-cost[(best+4)&7])>>10;
+   return int2(best,variance);
+  }
+  int2 strengthPair(int index){
+   int4 v=(int4)(index<2?_Strengths0:index<4?_Strengths1:index<6?_Strengths2:_Strengths3);
+   return (index&1)==0?v.xy:v.zw;
+  }
+  float4 intraDirection(v2f_img i):SV_Target{
+   int2 xy=(int2)i.pos.xy,base=xy*8;
+   int4 info=blockInfo(base,0);
+   int flags=max(max(info.r,blockInfo(base+int2(4,0),0).r),max(blockInfo(base+int2(0,4),0).r,blockInfo(base+4,0).r));
+   if((flags&2)==0)return 0;
+   int2 pair=strengthPair((flags>>2)&7);
+   if(!any(pair))return 0;
+   int2 stats=directionStats(xy,true);
+   int strength=stats.y==0?0:((pair.x>>2)*(4+(stats.y>>6?min(firstbithigh(stats.y>>6),12):0))+8)>>4;
+   return float4(stats.x,strength,pair.x,pair.y)/255.;
+  }
+  int constrainCdef(int diff,int strength,int damp){
+   if(strength==0)return 0;
+   return sign(diff)*min(abs(diff),max(0,strength-(abs(diff)>>max(0,damp-firstbithigh(strength)))));
+  }
+  float4 intraCdef(v2f_img i):SV_Target{
+   int plane;int2 p,size;
+   if(!unpackPoint((int2)i.pos.xy,plane,p,size))return 0;
+   int4 info=(int4)round(255*_ModeTex.Load(int3((p<<planeShift(plane))>>3,0)));
+   int raw=plane==0?info.z:info.w;
+   int value=planeAt(_Deblocked,p,plane);
+   if(raw==0)return value/255.;
+   int strength=plane==0?info.y:raw>>2,secondary=(raw&3)==3?4:raw&3;
+   static const int dirs422[8]={7,0,2,4,5,6,6,6};
+   int dir=plane!=0&&_IntraSize.z!=_IntraSize.w?dirs422[info.x]:info.x;
+   if((raw>>2)==0)dir=0;
+   int damp=(int)_FilterParams.y-(plane==0?0:1),sum=0,lo=value,hi=value;
+   [unroll]for(int j=0;j<2;j++){
+    [unroll]for(int side=-1;side<=1;side+=2){
+     [unroll]for(int delta=-2;delta<=2;delta+=2){
+      int2 q=p+side*cdefOffsets[((dir+delta)&7)*2+j];
+      if(all(q>=0)&&all(q<size)){
+       int sample=planeAt(_Deblocked,q,plane);
+       int weight=delta==0?((strength&1)?3:(j==0?4:2)):(2-j);
+       sum+=weight*constrainCdef(sample-value,delta==0?strength:secondary,damp);
+       hi=max(hi,sample);lo=min(lo,sample);
+      }
+     }
+    }
+   }
+   value+=((8+sum-(sum<0?1:0))>>4);
+   if(strength!=0&&secondary!=0)value=clamp(value,lo,hi);
+   return value/255.;
+  }
+  // Restoration uses pre-CDEF samples for the two context lines at internal stripe boundaries.
+  int restoreSample(int2 p,int plane,int2 size,int2 stripe){
+   p=clamp(p,0,size-1);
+   if(p.y<stripe.x||p.y>=stripe.y){
+    p.y=clamp(p.y,stripe.x-2,stripe.y+1);
+    return planeAt(_Deblocked,p,plane);
+   }
+   return planeAt(_CdefOutput,p,plane);
+  }
+  int wienerPixel(int2 p,int plane,int2 size,int2 stripe,int3 v,int3 h){
+   int4 vt=int4(v,128-2*(v.x+v.y+v.z)),ht=int4(h,128-2*(h.x+h.y+h.z));
+   int total=0;
+   [loop]for(int y=-3;y<=3;y++){
+    int sum=0;
+    [loop]for(int x=-3;x<=3;x++)
+     sum+=ht[3-abs(x)]*restoreSample(p+int2(x,y),plane,size,stripe);
+    total+=vt[3-abs(y)]*clamp((sum+4)>>3,-2048,6143);
+   }
+   return clamp((total+1024)>>11,0,255);
+  }
+  static const int sgrWide[16]={140,112,93,80,70,58,47,37,30,25,0,0,0,0,56,22};
+  static const int sgrNarrow[16]={3236,2158,1618,1438,1295,1177,1079,996,925,863,2589,1618,1177,925,0,0};
+  int sgrEstimate(int2 p,int plane,int2 size,int2 stripe,int radius,int strength,int center){
+   int total=0;
+   bool odd=radius==2&&(p.y&1)!=0;
+   [loop]for(int y=-1;y<=1;y++){
+    if(radius==2&&(odd?y!=0:y==0))continue;
+    [loop]for(int x=-1;x<=1;x++){
+     int weight=radius==2?(x==0?6:5):(x*y==0?4:3);
+     int sum=0,squares=0;
+     [loop]for(int r=-radius;r<=radius;r++){
+      [loop]for(int c=-radius;c<=radius;c++){
+       int value=restoreSample(p+int2(x+c,y+r),plane,size,stripe);
+       sum+=value;
+       squares+=value*value;
+      }
+     }
+     int n=radius==2?25:9;
+     uint z=((uint)(squares*n-sum*sum)*(uint)strength+524288u)>>20;
+     int a=z==0?1:z>=255?256:(int)((256*z+((z+1)>>1))/(z+1));
+     int b=((256-a)*sum*(radius==2?164:455)+2048)>>12;
+     total+=weight*(a*center+b);
+    }
+   }
+   return odd?(total+128)>>8:(total+256)>>9;
+  }
+  float4 intraRestore(v2f_img i):SV_Target{
+   int plane;int2 p,extent;
+   if(!unpackPoint((int2)i.pos.xy,plane,p,extent))return 0;
+   int2 shift=planeShift(plane);
+   int2 size=((int2)_SourceSize.xy+shift)>>shift;
+   if(any(p>=size))return 0;
+   int center=planeAt(_CdefOutput,p,plane);
+   int unit=plane==0?(int)_FilterParams.z:(int)_FilterParams.w;
+   if(unit==0)return center/255.;
+   int stripeHeight=64>>shift.y,offset=8>>shift.y;
+   int2 cell=min((p+int2(0,offset))/unit,max(0,(size+unit/2)/unit-1));
+   int2 index=int2(cell.x*2,cell.y+64*plane);
+   int4 t=(int4)round(_UnitParams.Load(int3(index,0))*255);
+   if(t.x==0)return center/255.;
+   int start=(p.y+offset)/stripeHeight*stripeHeight-offset;
+   int2 stripe=int2(max(start,0),min(size.y,start+stripeHeight));
+   if(t.x==1){
+    int3 h=(int3)round(_UnitParams.Load(int3(index+int2(1,0),0)).rgb*255)-128;
+    return wienerPixel(p,plane,size,stripe,t.yzw-128,h)/255.;
+   }
+   int ep=t.y,wide=sgrWide[ep],narrow=sgrNarrow[ep];
+   int w0=t.z-128,w1=128-w0-(t.w-128);
+   int u=center<<4,total=u<<7;
+   if(wide!=0)total+=w0*(sgrEstimate(p,plane,size,stripe,2,wide,center)-u);
+   if(narrow!=0)total+=w1*(sgrEstimate(p,plane,size,stripe,1,narrow,center)-u);
+   return clamp((total+1024)>>11,0,255)/255.;
+  }
+
   float4 intraRgb(v2f_img i):SV_Target{
    int2 p=displayedPixel(i);
-   float y=readIntra(p,0);
+   float y=planeAt(_Filtered,p,0);
    if(_IntraSize.z<0)return displayYuv(y,128,128);
    int2 uv=p>>(int2)_IntraSize.zw;
-   return displayYuv(y,readIntra(uv,1),readIntra(uv,2));
+   return displayYuv(y,planeAt(_Filtered,uv,1),planeAt(_Filtered,uv,2));
   }
   ENDCG
   Pass { CGPROGRAM
@@ -676,6 +876,26 @@ int filteredLuma(int2 pixel,int block,int local){
    #pragma target 5.0
    #pragma vertex vert_img
    #pragma fragment intraRgb
+   ENDCG }
+  Pass { CGPROGRAM
+   #pragma target 5.0
+   #pragma vertex vert_img
+   #pragma fragment intraDeblock
+   ENDCG }
+  Pass { CGPROGRAM
+   #pragma target 5.0
+   #pragma vertex vert_img
+   #pragma fragment intraDirection
+   ENDCG }
+  Pass { CGPROGRAM
+   #pragma target 5.0
+   #pragma vertex vert_img
+   #pragma fragment intraCdef
+   ENDCG }
+  Pass { CGPROGRAM
+   #pragma target 5.0
+   #pragma vertex vert_img
+   #pragma fragment intraRestore
    ENDCG }
  }
 }
