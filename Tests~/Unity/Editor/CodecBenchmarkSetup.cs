@@ -14,7 +14,11 @@ using VRC.SDK3.Components;
 [InitializeOnLoad]
 public static class CodecBenchmarkSetup
 {
-    const string DirectoryPath = "Logs/CodecBenchmark";
+    static bool Replay => Array.IndexOf(Environment.GetCommandLineArgs(), "-codecReplay") >= 0;
+    static bool External => Replay || Array.IndexOf(Environment.GetCommandLineArgs(), "-codecExternal") >= 0;
+    static bool Odd => Array.IndexOf(Environment.GetCommandLineArgs(), "-codecOdd") >= 0;
+    static string DirectoryPath => Replay ? "Logs/CodecReplay" : External ? "Logs/CodecExternal" :
+                                   Odd ? "Logs/CodecOdd" : "Logs/CodecBenchmark";
     const string State = "CodecBenchmark.";
     static readonly int[] Widths = { 256, 512, 640, 1280, 1920 };
     static readonly int[] Heights = { 144, 288, 360, 720, 1080 };
@@ -79,7 +83,7 @@ public static class CodecBenchmarkSetup
             File.Delete(Path.Combine(DirectoryPath, "group.done"));
             int group = SessionState.GetInt(State + "group", 0) + 1;
             SessionState.SetInt(State + "group", group);
-            if (group == Widths.Length * 2)
+            if (group == (External ? 1 : Odd ? 6 : Widths.Length * 2))
             {
                 EditorApplication.delayCall += () => Restore(true);
                 return;
@@ -99,36 +103,68 @@ public static class CodecBenchmarkSetup
         int group = SessionState.GetInt(State + "group", 0);
         int width = Widths[group / 2], height = Heights[group / 2];
         bool subsampled = group % 2 == 0;
+        if (Odd)
+        {
+            width = new[] { 321, 500, 65 }[group / 2];
+            height = new[] { 181, 333, 1591 }[group / 2];
+        }
         var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
         var descriptor = new GameObject("Benchmark world").AddComponent<VRCSceneDescriptor>();
         descriptor.spawns = new[] { new GameObject("Spawn").transform };
         new GameObject("View").AddComponent<Camera>().tag = "MainCamera";
         var benchmark = new GameObject("Codec benchmark").AddComponent<CodecBenchmark>();
         benchmark.directory = Path.GetFullPath(DirectoryPath);
+        benchmark.avifOnly = Odd;
+        if (External)
+        {
+            benchmark.external = File.ReadAllLines(Path.Combine(benchmark.directory, "files.txt"));
+            for (int i = 0; i < benchmark.external.Length; i++)
+            {
+                string name = benchmark.external[i];
+                if (name != Path.GetFileName(name) || !name.EndsWith(".avif", StringComparison.Ordinal))
+                    throw new InvalidDataException("Invalid fixture filename.");
+                benchmark.external[i] = Path.Combine(benchmark.directory, "inputs", name);
+            }
+            if (benchmark.external.Length == 0) throw new InvalidDataException("No external fixtures.");
+        }
         benchmark.width = width;
         benchmark.height = height;
         benchmark.subsampleChroma = subsampled;
         benchmark.encoders = new VRC.Udon.UdonBehaviour[2];
         benchmark.decoders = new VRC.Udon.UdonBehaviour[2];
-        AvifEncoderSetup.Create();
-        var avif = Selection.activeGameObject.GetComponent<AvifEncoder>();
-        AvifEncoderSetup.Configure(avif, width, height, 60, AvifProcessingLoad.Fast, subsampled);
-        benchmark.encoders[0] = UdonSharpEditorUtility.GetBackingUdonBehaviour(avif);
-        benchmark.input = avif.gpuTransform.inputTexture;
+        if (!External)
+        {
+            AvifEncoderSetup.Create();
+            var avif = Selection.activeGameObject.GetComponent<AvifEncoder>();
+            AvifEncoderSetup.Configure(avif, width, height, 60, AvifProcessingLoad.Fast, subsampled);
+            benchmark.encoders[0] = UdonSharpEditorUtility.GetBackingUdonBehaviour(avif);
+            benchmark.input = avif.gpuTransform.inputTexture;
+        }
         AvifEncoderSetup.CreateDecoder();
         var decoder = Selection.activeGameObject.GetComponent<AvifDecoder>();
         AvifEncoderSetup.Configure(decoder, AvifProcessingLoad.Fast);
         benchmark.decoders[0] = UdonSharpEditorUtility.GetBackingUdonBehaviour(decoder);
-        JpegCodecSetup.Create();
-        var jpeg = Selection.activeGameObject.GetComponent<JpegEncoder>();
-        jpeg.width = width;
-        jpeg.height = height;
-        jpeg.subsampleChroma = subsampled;
-        jpeg.inputTexture = benchmark.input;
-        UdonSharpEditorUtility.CopyProxyToUdon(jpeg);
-        benchmark.encoders[1] = UdonSharpEditorUtility.GetBackingUdonBehaviour(jpeg);
-        benchmark.decoders[1] =
-            UdonSharpEditorUtility.GetBackingUdonBehaviour(jpeg.GetComponent<JpegDecoder>());
+        if (External)
+        {
+            // A cold geometry shader import can take longer than the Udon VM
+            // watchdog. Do that Editor-only work outside the measured callback.
+            foreach (Material mat in new[] { decoder.entropyMaterial, decoder.material })
+                for (int pass = 0; pass < mat.passCount; pass++)
+                    ShaderUtil.CompilePass(mat, pass, true);
+        }
+        if (!External)
+        {
+            JpegCodecSetup.Create();
+            var jpeg = Selection.activeGameObject.GetComponent<JpegEncoder>();
+            jpeg.width = width;
+            jpeg.height = height;
+            jpeg.subsampleChroma = subsampled;
+            jpeg.inputTexture = benchmark.input;
+            UdonSharpEditorUtility.CopyProxyToUdon(jpeg);
+            benchmark.encoders[1] = UdonSharpEditorUtility.GetBackingUdonBehaviour(jpeg);
+            benchmark.decoders[1] =
+                UdonSharpEditorUtility.GetBackingUdonBehaviour(jpeg.GetComponent<JpegDecoder>());
+        }
         System.IO.Directory.CreateDirectory("Assets/CodecBenchmark");
         EditorSceneManager.SaveScene(scene, "Assets/CodecBenchmark/Benchmark.unity");
         var settings =

@@ -17,7 +17,9 @@ public class CodecBenchmark : MonoBehaviour
     public RenderTexture input;
     public string directory;
     public int width, height;
-    public bool subsampleChroma;
+    public bool subsampleChroma, avifOnly;
+    public string[] external;
+    bool External => external != null && external.Length > 0;
     [Serializable]
     public class Measurement
     {
@@ -33,7 +35,7 @@ public class CodecBenchmark : MonoBehaviour
     Measurement measurement;
     RenderTexture display;
     static readonly string[] Images = { "library", "bar", "lounge" };
-    int Codec => job % 2;
+    int Codec => External || avifOnly ? 0 : job % 2;
     int Quality => 60 + job / 6 * 10;
     string Image => Images[job / 2 % 3];
 
@@ -53,6 +55,14 @@ public class CodecBenchmark : MonoBehaviour
 
     void Begin()
     {
+        if (External)
+        {
+            byte[] bytes = File.ReadAllBytes(external[job]);
+            measurement = new Measurement { id = Path.GetFileNameWithoutExtension(external[job]),
+                                            codec = "AVIF", bytes = bytes.Length };
+            StartDecode(bytes);
+            return;
+        }
         if (source) Destroy(source);
         source = new Texture2D(2, 2, TextureFormat.RGBA32, false, false);
         if (!source.LoadImage(File.ReadAllBytes(Path.Combine(directory, "images", Image + ".png"))))
@@ -71,6 +81,15 @@ public class CodecBenchmark : MonoBehaviour
         firstFrame = Time.frameCount;
         phase = 1;
         encoders[Codec].SendCustomEvent("BeginEncoding");
+    }
+
+    void StartDecode(byte[] bytes)
+    {
+        decoders[Codec].SetProgramVariable(Codec == 0 ? "inputAvif" : "inputJpeg", bytes);
+        startedAt = lastSample = Time.realtimeSinceStartupAsDouble;
+        firstFrame = Time.frameCount;
+        phase = 2;
+        decoders[Codec].SendCustomEvent("BeginDecoding");
     }
 
     void LateUpdate()
@@ -132,11 +151,7 @@ public class CodecBenchmark : MonoBehaviour
             measurement.bytes = bytes.Length;
             File.WriteAllBytes(Path.Combine(directory, measurement.id + (Codec == 0 ? ".avif" : ".jpg")),
                                bytes);
-            decoders[Codec].SetProgramVariable(Codec == 0 ? "inputAvif" : "inputJpeg", bytes);
-            startedAt = lastSample = Time.realtimeSinceStartupAsDouble;
-            firstFrame = Time.frameCount;
-            phase = 2;
-            decoders[Codec].SendCustomEvent("BeginDecoding");
+            StartDecode(bytes);
             return;
         }
         if (phase != 2) return;
@@ -152,6 +167,13 @@ public class CodecBenchmark : MonoBehaviour
         }
         // Validation runs after the measured completion fence; no validation work affects timing.
         var decoded = (RenderTexture)decoders[Codec].GetProgramVariable("resultTexture");
+        if (External)
+        {
+            width = measurement.width = decoded.width;
+            height = measurement.height = decoded.height;
+        }
+        if (width != decoded.width || height != decoded.height)
+            throw new InvalidDataException("Unexpected decoded dimensions for " + measurement.id);
         display =
             new RenderTexture(width, height, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB);
         display.Create();
@@ -182,7 +204,7 @@ public class CodecBenchmark : MonoBehaviour
                            JsonUtility.ToJson(measurement) + "\n");
         Debug.Log("CODEC_BENCHMARK " + JsonUtility.ToJson(measurement));
         job++;
-        if (job < 18)
+        if (job < (External ? external.Length : avifOnly ? 1 : 18))
         {
             Begin();
             return;
