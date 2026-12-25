@@ -39,13 +39,12 @@ public class ImageDecoder : UdonSharpBehaviour
             return false;
         }
         decodingJpeg = bytes[0] == 255 && bytes[1] == 216;
-        if (!decodingJpeg &&
-            !(bytes.Length >= 8 && bytes[4] == 102 && bytes[5] == 116 && bytes[6] == 121 && bytes[7] == 112))
+        if (!decodingJpeg && bytes.Length < 8)
         {
             error = "The image format is not supported. Provide AVIF or JPEG bytes.";
             return false;
         }
-        // Signature selects the implementation; its parser owns full profile validation.
+        // The AVIF parser locates ftyp even after free/uuid boxes.
         if (!avifDecoder || !jpegDecoder)
         {
             error = "Create a configured decoder using Tools > Image Codec > Create decoder.";

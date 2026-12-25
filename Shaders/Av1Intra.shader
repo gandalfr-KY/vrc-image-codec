@@ -9,7 +9,7 @@ Shader "VrcImageCodec/AV1 Intra"
   #include "CodecCommon.hlsl"
   #include "Av1Transforms.hlsl"
   Texture2D<float4> _MainTex,_ReconTex,_QuantTex,_SourceTex,_ModeTex,_CflTex,_OptimizedTex,_CandidateTex,_UvCandidates,_UvModeTex,_ModeCosts,_Shortlist,_SourceYuvTex;
-  float4 _AtlasSize,_PhotoSize,_PackedSize;
+  float4 _AtlasSize,_PhotoSize,_PackedSize,_SourceSize,_ViewX,_ViewY,_Matrix,_Range;
   int _Chroma444;
   Texture2D<float4> _EvenPackets, _OddPackets, _Predicted;
   int _StateRows, _DecodeChroma;
@@ -45,7 +45,7 @@ Shader "VrcImageCodec/AV1 Intra"
    int count=((xy.x>0?1:0)+(xy.y>0?1:0))*n;return count==0?128:(sum+count/2)/count;
   }
   int3 sourcePixel(int2 p){
-   p=clamp(p,0,(int2)_PhotoSize.xy-1);if(_FlipSourceY!=0)p.y=(int)_PhotoSize.y-1-p.y;
+   p=clamp(p,0,(int2)_SourceSize.xy-1);if(_FlipSourceY!=0)p.y=(int)_SourceSize.y-1-p.y;
    float3 rgb=_SourceTex.Load(int3(p,0)).rgb;
    if(_LinearInput!=0)rgb=float3(LinearToGammaSpaceExact(rgb.r),LinearToGammaSpaceExact(rgb.g),LinearToGammaSpaceExact(rgb.b));
    return (int3)floor(saturate(rgb)*255+.5);
@@ -531,21 +531,40 @@ int filteredLuma(int2 pixel,int block,int local){
   }
   float4 decodedPrediction(v2f_img i):SV_Target{return decodeWave(i,false);}
   float4 commitPrediction(v2f_img i):SV_Target{return decodeWave(i,true);}
-  float4 decodedRgb(v2f_img i):SV_Target{
-   // AVIF rows are top-first; Unity display textures are bottom-first.
-   // Blit UV orientation differs between Editor and VRChat, so convert raster Y explicitly.
-   int2 pixel=min((int2)i.pos.xy,(int2)_PhotoSize.xy-1);
-   pixel.y=(int)_PhotoSize.y-1-pixel.y;
-   int block=(pixel.y/8)*(int)_PhotoSize.z+pixel.x/8;
-   float y=filteredLuma(pixel,block,(pixel.y%8)*8+pixel.x%8)/255.;
-   int cp=_Chroma444!=0?(pixel.y%8)*8+pixel.x%8:((pixel.y%8)/2)*4+(pixel.x%8)/2;
-   float u=(rawAt(block,PlaneOffset(1)+cp)-128)/255.;
-   float v=(rawAt(block,PlaneOffset(2)+cp)-128)/255.;
-   float3 rgb=saturate(float3(y+1.402*v,y-.344136*u-.714136*v,y+1.772*u));
+  int2 displayedPixel(v2f_img i){
+   float3 p=float3(floor(i.pos.x),_ViewY.w-1-floor(i.pos.y),1);
+   int2 pixel=int2(dot(_ViewX.xyz,p),dot(_ViewY.xyz,p));
+   if(any(pixel<0)||any(pixel>=(int2)_SourceSize.xy))discard;
+   return pixel;
+  }
+  float4 displayYuv(float luma,float cb,float cr){
+   float y=(luma-_Range.x)/_Range.y,u=(cb-128)/_Range.z,v=(cr-128)/_Range.z;
+   float3 rgb=_Range.w==0?float3(cr,luma,cb)/255.:
+    saturate(float3(y+_Matrix.x*v,y+_Matrix.y*u+_Matrix.z*v,y+_Matrix.w*u));
    #ifndef UNITY_COLORSPACE_GAMMA
     rgb=float3(CodecSrgbToLinear(rgb.r),CodecSrgbToLinear(rgb.g),CodecSrgbToLinear(rgb.b));
    #endif
    return float4(rgb,1);
+  }
+  float4 decodedRgb(v2f_img i):SV_Target{
+   int2 pixel=displayedPixel(i);
+   int block=(pixel.y/8)*(int)_PhotoSize.z+pixel.x/8;
+   int local=(pixel.y%8)*8+pixel.x%8;
+   float y=_SourceSize.w!=0?filteredLuma(pixel,block,local):rawAt(block,local);
+   int cp=_Chroma444!=0?local:((pixel.y%8)/2)*4+(pixel.x%8)/2;
+   return displayYuv(y,rawAt(block,PlaneOffset(1)+cp),rawAt(block,PlaneOffset(2)+cp));
+  }
+  Texture2D<float4> _IntraSamples;
+  float4 _IntraSize;
+  float readIntra(int2 p,int plane){
+   return round(255*_IntraSamples.Load(int3(p.x>>2,p.y+plane*(int)_IntraSize.y,0))[p.x&3]);
+  }
+  float4 intraRgb(v2f_img i):SV_Target{
+   int2 p=displayedPixel(i);
+   float y=readIntra(p,0);
+   if(_IntraSize.z<0)return displayYuv(y,128,128);
+   int2 uv=p>>(int2)_IntraSize.zw;
+   return displayYuv(y,readIntra(uv,1),readIntra(uv,2));
   }
   ENDCG
   Pass { CGPROGRAM
@@ -652,6 +671,11 @@ int filteredLuma(int2 pixel,int block,int local){
    #pragma target 5.0
    #pragma vertex vert_img
    #pragma fragment decodedRows
+   ENDCG }
+  Pass { CGPROGRAM
+   #pragma target 5.0
+   #pragma vertex vert_img
+   #pragma fragment intraRgb
    ENDCG }
  }
 }
