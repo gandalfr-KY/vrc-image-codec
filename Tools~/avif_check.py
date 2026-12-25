@@ -18,6 +18,7 @@ def boxes(blob):
         size, kind = struct.unpack_from(">I4s", blob, pos)
         header = 8
         if size == 1:
+            require(len(blob) - pos >= 16, "short large-size box header")
             size = struct.unpack_from(">Q", blob, pos + 8)[0]
             header += 8
         if size == 0:
@@ -44,6 +45,7 @@ def obus(payload):
         require(flags & 0x87 == 2, "expected sized, unlayered OBU")
         length = 0
         for index in range(8):
+            require(pos < len(payload), "short OBU length")
             b = payload[pos]
             pos += 1
             length |= (b & 127) << (index * 7)
@@ -59,6 +61,7 @@ def obus(payload):
 def check(blob):
     require(blob[4:8] == b"ftyp", "ftyp must be first")
     ftyp = one(blob, b"ftyp")
+    require(len(ftyp) >= 8 and not len(ftyp) % 4, "malformed brand list")
     brands = {ftyp[i:i+4] for i in range(8, len(ftyp), 4)}
     require(ftyp[:4] == b"avif" and brands >= {b"avif", b"mif1", b"miaf"}, "brands")
     meta = one(blob, b"meta", True)
@@ -96,7 +99,8 @@ def check(blob):
         return int(out, 2)
 
     profile = read(3)
-    require(profile in (0, 1) and (b"MA1A" if profile else b"MA1B") in brands, "profile brand")
+    profile_brands = brands & {b"MA1A", b"MA1B"}
+    require(profile in (0, 1) and profile_brands == {b"MA1A" if profile else b"MA1B"}, "profile brand")
     require(read(2) == 3, "reduced still header")
     level = read(5)
     limits = [(0, 147456, 2048, 1152), (1, 278784, 2816, 1584), (4, 665856, 4352, 2448),
@@ -149,4 +153,3 @@ if __name__ == "__main__":
         except Exception as exc:
             raise SystemExit(f"{path.name}: {exc}") from exc
     print(f"Verified {len(paths)} encoder files")
-
