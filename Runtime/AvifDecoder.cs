@@ -185,6 +185,8 @@ public class AvifDecoder : UdonSharpBehaviour
         }
         else
             Reconstruct();
+        if (gridCols * gridRows > 1)
+            progress = (tileIndex + (stage == OutputStage ? 1f : progress)) / (gridCols * gridRows);
         float work = Time.realtimeSinceStartup - before;
         cpuSeconds += work;
         maxStepMs = Mathf.Max(maxStepMs, work * 1000);
@@ -216,7 +218,19 @@ public class AvifDecoder : UdonSharpBehaviour
         }
         if (bytes[0] != 0 || bytes[1] != 0 || bytes[2] != 0 || bytes[3] != 0)
         {
-            Fail("Invalid or unsupported AV1 entropy stream.");
+            // No AV1 sequence flag can guarantee a fixed partition tree. A
+            // different encoder can use the same sequence tools. Retry once
+            // with the full intra grammar, without publishing partial output.
+            if (intraModels == null || intraModels.Length < 19029)
+            {
+                Fail("Invalid or unsupported AV1 entropy stream.");
+                return;
+            }
+            data = inputAvif;
+            SelectItem(tileItems[tileIndex]);
+            if (!busy) return;
+            stage = IntraStage;
+            BeginIntra();
             return;
         }
         decodedBlocks = blockColumns * blockRows;
@@ -921,7 +935,9 @@ public class AvifDecoder : UdonSharpBehaviour
             tileSizeBytes = Bits(2) + 1;
         }
         nextTile = 0;
+        paddingLeft = 4096;
     }
+    private int paddingLeft;
     private int Delta()
     {
         if (Bits(1) == 0) return 0;
@@ -954,7 +970,15 @@ public class AvifDecoder : UdonSharpBehaviour
         uAc = mono ? 0 : Delta();
         vDc = separate ? Delta() : uDc;
         vAc = separate ? Delta() : uAc;
-        if (Bits(1) != 0) Fail("AV1 quantizer matrices are unsupported.");
+        usingMatrices = Bits(1) != 0;
+        if (usingMatrices)
+        {
+            matrixLevel[0] = Bits(4);
+            matrixLevel[1] = Bits(4);
+            matrixLevel[2] = uvDelta ? Bits(4) : matrixLevel[1];
+            if (inverseWeights == null || inverseWeights.Length != 100320)
+                Fail("Configure the AVIF decoder in the Editor to install the inverse quantization weights.");
+        }
         Segments();
         deltaQScale = quantizerIndex != 0 && Bits(1) != 0 ? 1 << Bits(2) : 0;
         deltaLfScale = deltaQScale != 0 && Bits(1) != 0 ? 1 << Bits(2) : 0;
@@ -1015,7 +1039,8 @@ public class AvifDecoder : UdonSharpBehaviour
         if (filmGrain && Bits(1) != 0) Fail("AV1 film grain is unsupported.");
         // Recognize the encoder's header, not just the set of enabled AV1 tools.
         // The accelerated grammar additionally assumes a fixed partition tree.
-        fixedProfile = !segmented && reduced && widthBits == 16 && heightBits == 16 && yDc == 0 && uDc == -16 &&
+        fixedProfile = !segmented && !usingMatrices && reduced && widthBits == 16 && heightBits == 16 &&
+                       yDc == 0 && uDc == -16 &&
                        uAc == -16 && deltaQScale == 0 && !restoration && !use128 && !mono &&
                        subX == subY && !screen && !edgeFilter && !filterIntra &&
                        !lossless && quantizerIndex != 0 && !txSelect && reducedTx && tileCount == 1 &&
@@ -1045,7 +1070,16 @@ public class AvifDecoder : UdonSharpBehaviour
             if (length < 1 || length > headerEnd - p) { Fail("Bad AV1 tile bounds."); return; }
             tileStart[t] = p;
             p += length;
-            tileEnd[t] = p;
+            // AV1 permits zero bytes after the arithmetic stop bit. Exclude them
+            // from the coded interval so both range decoders verify the same end.
+            int stop = p;
+            while (stop > tileStart[t] && data[stop-1] == 0)
+            {
+                if (--paddingLeft < 0) { Fail("More than 4096 bytes of AV1 tile padding."); return; }
+                stop--;
+            }
+            if (stop == tileStart[t]) { Fail("Missing AV1 tile stop bit."); return; }
+            tileEnd[t] = stop;
         }
         nextTile = end + 1;
     }
@@ -1094,6 +1128,11 @@ public class AvifDecoder : UdonSharpBehaviour
     // General intra path. Work resumes at a partition or transform boundary.
     // The shader decoder keeps its own CDFs and never allocates this state.
     [HideInInspector] public int[] intraModels;
+    [HideInInspector] public byte[] inverseWeights;
+    private bool usingMatrices;
+    private int[] matrixLevel = new int[3];
+    // By log2(width/4), log2(height/4), after clipping 64-point dimensions.
+    private int[] matrixOffset = { 0,1360,2704,-1, 1392,16,1424,2832, 2768,1552,80,1680, -1,3088,2192,336 };
     private int[] cdf, above, left, topCoeff, sideCoeff, blockStack, levels, residual;
     private int[] modeContext = { 0,1,2,3,4,4,4,4,3,0,1,2,0 };
     private int[] uvTransforms = { 0,1,2,0,3,1,2,2,1,3,1,2,3,0 };
@@ -1131,6 +1170,11 @@ public class AvifDecoder : UdonSharpBehaviour
         {
             range <<= 1;
             shift++;
+        }
+        if (bitCount + shift >= 8 * (tileEnd[tile] - tileStart[tile]))
+        {
+            Fail("AV1 entropy read past the tile end.");
+            return;
         }
         // Keep eight look-ahead bits in the low byte. Bits beyond the tile are virtual ones.
         while (shift > 0 && busy)
@@ -1697,6 +1741,13 @@ public class AvifDecoder : UdonSharpBehaviour
         int sum = 0, dc = 0, shift = tw * th > 1024 ? 2 : tw * th > 256 ? 1 : 0;
         int dcQ = dcQuant[Mathf.Clamp(blockQ + (plane == 0 ? yDc : plane == 1 ? uDc : vDc),0,255)];
         int acQ = acQuant[Mathf.Clamp(blockQ + (plane == 0 ? 0 : plane == 1 ? uAc : vAc),0,255)];
+        int weights = -1;
+        if (usingMatrices && !lossless && txType < 9 && matrixLevel[plane] != 15)
+        {
+            int offset = matrixOffset[LogSize(w) * 4 + LogSize(h)];
+            if (offset < 0) { Fail("Invalid AV1 quantization matrix dimensions."); return 0; }
+            weights = (matrixLevel[plane] * 2 + pt) * 3344 + offset;
+        }
         for (int k = 0; k < end && busy; k++)
         {
             int loc = oneD == 0 ? scan[k] : txType == 10 ? k / w * 36 + k % w : k % h * 36 + k / h;
@@ -1707,7 +1758,9 @@ public class AvifDecoder : UdonSharpBehaviour
             if (k == 0) dc = sign == 0 ? 1 : -1;
             if (value == 15) value += Golomb();
             sum += value;
-            int dequant = ((value * (k == 0 ? dcQ : acQ)) & 16777215) >> shift;
+            int q = k == 0 ? dcQ : acQ;
+            if (weights >= 0) q = (q * inverseWeights[weights + (loc % 36) * h + loc / 36] + 16) >> 5;
+            int dequant = ((value * q) & 16777215) >> shift;
             residual[(loc / 36) * tw + loc % 36] = Mathf.Clamp(sign != 0 ? -dequant : dequant,-32768,32767);
         }
         return Mathf.Min(sum,63) | (dc << 8);
@@ -1924,7 +1977,8 @@ public class AvifDecoder : UdonSharpBehaviour
         {
             int used = 1 + bitCount;
             int total = (tileEnd[tile] - tileStart[tile]) * 8;
-            if (used > total || total - used > 7)
+            int marker = 128 >> (bitCount & 7);
+            if (used > total || total - used > 7 || (data[tileEnd[tile]-1] & (2*marker-1)) != marker)
             {
                 Fail("Invalid AV1 tile termination.");
                 return;
@@ -2224,7 +2278,15 @@ public class AvifDecoder : UdonSharpBehaviour
         int mapOrigin = (plane == 0 ? 0 : 4096) + 64*(py-planeY) + px-planeX;
         int average = modeId == 13 ? ChromaAverage() : 0, alpha = plane == 1 ? alphaU : alphaV;
         bool constant = nonZero == 1 && txType == 0 && !lossless;
-        for (int y = 0; y < h; y++)
+        // Large flat regions are common in screen captures. Fill the first
+        // row once and let the VM copy it instead of interpreting each pixel.
+        if (modeId == 0 && !useFilter && !usePalette && (nonZero == 0 || constant) && w >= 8)
+        {
+            byte value = (byte)Mathf.Clamp(dc + residual[0],0,255);
+            for (int x = 0; x < w; x++) samples[offset+x] = value;
+            for (int y = 1; y < h; y++) Array.Copy(samples,offset,samples,offset+y*stride,w);
+        }
+        else for (int y = 0; y < h; y++)
         {
             int dst = offset+y*stride, v = west[y+2];
             for (int x = 0; x < w; x++)

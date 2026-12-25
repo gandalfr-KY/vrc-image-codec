@@ -230,6 +230,7 @@ public static class AvifEncoderSetup
                 EntropyMaterial(null, "VrcImageCodec/AV1 Decode", directory + "/Decode entropy.mat");
         if (!decoder.initialCdf) decoder.initialCdf = InitialCdf(directory);
         decoder.intraModels = AvifProbabilityDefaults.CreateIntraModels();
+        decoder.inverseWeights = AvifProbabilityDefaults.CreateInverseWeights();
         decoder.materialSource = CodecMaterialSetup.Configure(
             decoder.materialSource, decoder.transform, new[] { decoder.material, decoder.entropyMaterial });
     }

@@ -40,7 +40,9 @@ void Refill()
         rangeCount += 8;
         shift -= 8;
     }
-    if (at == _End) rangeCount = 16384;
+    // The arithmetic reader can consume fourteen virtual look-ahead bits.
+    // Retain the signed count so the final pass can check the tile stop bit.
+    if (rangeCount < -14) valid = false;
 }
 void NormalizeRange()
 {
@@ -521,7 +523,11 @@ float4 StoreState(StatePoint item) : SV_Target
 }
 float4 ReadStatus(v2f_img i) : SV_Target
 {
-    return CodecBytes(StateCell(16385).y != 0 ? 0 : 1);
+    float4 tail = StateCell(16385);
+    int unused = 14 + (int)StateCell(16384).w;
+    if (tail.y == 0 || (int)tail.x != _End || unused < 0 || unused > 7) return CodecBytes(1);
+    uint marker = 1u << unused;
+    return CodecBytes((ByteAt(_End - 1) & (2u * marker - 1u)) == marker ? 0 : 1);
 }
 float4 CopyState(v2f_img i) : SV_Target
 {

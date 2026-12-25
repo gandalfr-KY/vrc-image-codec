@@ -23,8 +23,8 @@ public class ImageDecoder : UdonSharpBehaviour
     public RenderTexture ResultTexture => resultTexture;
     public string LastError => error;
 
-    /// <summary>Starts decoding this library's AVIF/JPEG profile. True means accepted, not
-    /// completed.</summary> <remarks>Keep bytes unchanged until processing and pending GPU readbacks
+    /// <summary>Starts a supported AVIF still image or a package JPEG. True means accepted.</summary>
+    /// <remarks>Keep bytes unchanged until processing and pending GPU readbacks
     /// finish.</remarks>
     public bool TryBeginDecoding(byte[] bytes)
     {
