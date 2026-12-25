@@ -36,12 +36,18 @@ public class AvifDecoder : UdonSharpBehaviour
     private byte[] statusReadback = new byte[4];
     private bool disableCdfUpdate;
     private int blockColumns, blockRows, decodedBlockCursor, blockLimit, stage, byteOffset, obuEnd, bitOffset,
-        headerEnd, quantizerIndex, quantizerContext, diagonal;
+        headerEnd, quantizerIndex, diagonal;
     private float startedAt;
     private bool ownsMaterials;
     private Texture2D upload;
-    private RenderTexture stateA, stateB, packets, status, quant, recon, filtered, mode, uvMode, scratch,
-        chromaScratch, output;
+    // Match Av1Decode.shader and the shared Av1Intra.shader pass order.
+    private const int EntropyStage = 0, ReconstructionStage = 1, OutputStage = 2;
+    private const int InitializePass = 0, DecodePass = 1, CopyPass = 2, StatusPass = 3;
+    private const int DirectionPass = 9, CommitPass = 10, ModesPass = 17, PredictPass = 18,
+                      RgbPass = 19, RowsPass = 20;
+    private const int ChunkBlocks = 16;
+    private int stateRows;
+    private RenderTexture stateA, stateB, status, recon, predicted, mode, uvMode, inverseRows, output;
     private int[] dcQuant = AvifQuantization.CreateDcQuant(), acQuant = AvifQuantization.CreateAcQuant();
 
     public void BeginDecoding()
@@ -68,11 +74,7 @@ public class AvifDecoder : UdonSharpBehaviour
         }
         blockColumns = width / 8;
         blockRows = height / 8;
-        quantizerContext = quantizerIndex <= 20    ? 0
-                           : quantizerIndex <= 60  ? 1
-                           : quantizerIndex <= 120 ? 2
-                                                   : 3;
-        int inputRows = (data.Length + 4095) / 4096;
+        int inputRows = CodecBuffers.ReusableRows(upload ? upload.height : 0, (data.Length + 4095) / 4096);
         if (!upload || upload.height != inputRows)
         {
             if (upload) Destroy(upload);
@@ -80,21 +82,28 @@ public class AvifDecoder : UdonSharpBehaviour
             upload.filterMode = FilterMode.Point;
             upload.wrapMode = TextureWrapMode.Clamp;
         }
-        if (uploadBuffer == null || uploadBuffer.Length != inputRows * 4096)
-            uploadBuffer = new byte[inputRows * 4096];
-        // Shader reads are bounded by the AVIF length, so unused padding need not be cleared.
-        Array.Copy(data, uploadBuffer, data.Length);
-        upload.LoadRawTextureData(uploadBuffer);
+        int uploadBytes = upload.height * 4096;
+        if (uploadBytes == data.Length)
+            upload.LoadRawTextureData(data);
+        else
+        {
+            if (uploadBuffer == null || uploadBuffer.Length != uploadBytes)
+                uploadBuffer = new byte[uploadBytes];
+            // All reads are bounded by the payload end, including after reuse for a smaller file.
+            Array.Copy(data, uploadBuffer, data.Length);
+            upload.LoadRawTextureData(uploadBuffer);
+        }
+        data = null;
         upload.Apply(false, false);
-        // Fixed shader layout: 4096 CDF contexts * 4 pixels, two range/cursor pixels,
-        // then two neighbour-context pixels per block. This is state size, not an input-byte cap.
-        int stateRows = (4096 * 4 + 2 + blockColumns * blockRows * 2 + 1023) / 1024;
-        stateA = CodecBuffers.Surface(stateA, 1024, stateRows, RenderTextureFormat.ARGBFloat);
-        stateB = CodecBuffers.Surface(stateB, 1024, stateRows, RenderTextureFormat.ARGBFloat);
-        // Each packet has three plane headers plus 64 Y and 16/64 U,V coefficient words.
-        packets = CodecBuffers.Surface(
-            packets, 1024, (blockColumns * blockRows * (subsampleChroma ? 99 : 195) + 1023) / 1024,
-            RenderTextureFormat.ARGB32);
+        // Copy only CDFs, cursor and nine rows of neighbour state per checkpoint.
+        // The 4x4 Morton chunks alternate on bit 2 of X. Each atlas keeps one
+        // half of the packets below the state: two mode cells and four coefficients per cell.
+        stateRows = (4096 * 4 + 2 + blockColumns * 9 * 2 + 1023) / 1024;
+        int packetColumns = ((blockColumns + 7) / 8) * 4;
+        int packetPixels = packetColumns * blockRows * (subsampleChroma ? 26 : 50);
+        int atlasHeight = stateRows + (packetPixels + 1023) / 1024;
+        stateA = CodecBuffers.Surface(stateA, 1024, atlasHeight, RenderTextureFormat.ARGBFloat);
+        stateB = CodecBuffers.Surface(stateB, 1024, atlasHeight, RenderTextureFormat.ARGBFloat);
         status = CodecBuffers.Surface(status, 1, 1, RenderTextureFormat.ARGB32);
         entropyMaterial.SetTexture("_Bytes", upload);
         entropyMaterial.SetTexture("_Initial", initialCdf);
@@ -102,11 +111,14 @@ public class AvifDecoder : UdonSharpBehaviour
         entropyMaterial.SetInt("_End", obuEnd);
         entropyMaterial.SetInt("_Cols", blockColumns);
         entropyMaterial.SetInt("_Rows", blockRows);
-        entropyMaterial.SetInt("_Qctx", quantizerContext);
+        entropyMaterial.SetInt("_Qctx", AvifQuantization.Context(quantizerIndex));
         entropyMaterial.SetInt("_Subsampled", subsampleChroma ? 1 : 0);
         entropyMaterial.SetInt("_DisableCdf", disableCdfUpdate ? 1 : 0);
-        VRCGraphics.Blit(Texture2D.blackTexture, stateA, entropyMaterial, 0);
-        decodedBlockCursor = stage = decodedBlocks = 0;
+        entropyMaterial.SetInt("_StateRows", stateRows);
+        entropyMaterial.SetInt("_OutputHeight", atlasHeight);
+        VRCGraphics.Blit(Texture2D.blackTexture, stateA, entropyMaterial, InitializePass);
+        stage = EntropyStage;
+        decodedBlockCursor = decodedBlocks = 0;
         blockLimit = ((blockColumns + 7) / 8) * ((blockRows + 7) / 8) * 64;
     }
     public void CancelDecoding()
@@ -125,28 +137,26 @@ public class AvifDecoder : UdonSharpBehaviour
     {
         if (!busy || readbackPending) return;
         float before = Time.realtimeSinceStartup;
-        if (stage == 0)
+        if (stage == EntropyStage)
         {
             float until = before + Mathf.Max(.25f, frameBudgetMs) * .001f;
+            Texture blank = Texture2D.blackTexture;
             do
             {
                 entropyMaterial.SetInt("_ChunkStart", decodedBlockCursor);
                 entropyMaterial.SetTexture("_State", stateA);
-                VRCGraphics.Blit(Texture2D.blackTexture, stateB, entropyMaterial, 3);
-                entropyMaterial.SetInt("_OutputHeight", stateB.height);
-                VRCGraphics.Blit(Texture2D.blackTexture, stateB, entropyMaterial, 1);
-                entropyMaterial.SetInt("_OutputHeight", packets.height);
-                VRCGraphics.Blit(Texture2D.blackTexture, packets, entropyMaterial, 2);
+                VRCGraphics.Blit(blank, stateB, entropyMaterial, CopyPass);
+                VRCGraphics.Blit(blank, stateB, entropyMaterial, DecodePass);
                 RenderTexture swap = stateA;
                 stateA = stateB;
                 stateB = swap;
-                decodedBlockCursor += 16;
+                decodedBlockCursor += ChunkBlocks;
             } while (decodedBlockCursor < blockLimit && Time.realtimeSinceStartup < until);
             progress = .75f * decodedBlockCursor / blockLimit;
             if (decodedBlockCursor >= blockLimit)
             {
                 entropyMaterial.SetTexture("_State", stateA);
-                VRCGraphics.Blit(Texture2D.blackTexture, status, entropyMaterial, 4);
+                VRCGraphics.Blit(blank, status, entropyMaterial, StatusPass);
                 readbackPending = true;
                 VRCAsyncGPUReadback.Request(status, 0, TextureFormat.RGBA32, this);
             }
@@ -168,7 +178,7 @@ public class AvifDecoder : UdonSharpBehaviour
             Fail("AVIF GPU readback failed.");
             return;
         }
-        if (stage == 2)
+        if (stage == OutputStage)
         {
             resultTexture = output;
             busy = false;
@@ -243,8 +253,15 @@ public class AvifDecoder : UdonSharpBehaviour
             return 0;
         }
         int value = 0;
-        for (int i = 0; i < count; i++)
-            value = (value << 1) | ((data[bitOffset >> 3] >> (7 - (bitOffset++ & 7))) & 1);
+        while (count > 0)
+        {
+            int available = 8 - (bitOffset & 7);
+            int take = count < available ? count : available;
+            int bits = data[bitOffset >> 3] >> (available - take);
+            value = (value << take) | (bits & ((1 << take) - 1));
+            bitOffset += take;
+            count -= take;
+        }
         return value;
     }
     private void Expect(int value, int count)
@@ -307,11 +324,9 @@ public class AvifDecoder : UdonSharpBehaviour
             return false;
         }
         subsampleChroma = profile == 0;
-        Expect(1, 1);
-        Expect(1, 1);
+        Expect(3, 2); // Still picture and reduced header.
         int level = Bits(5);
-        Expect(15, 4);
-        Expect(15, 4);
+        Expect(255, 8); // Two 16-bit dimension fields.
         width = Bits(16) + 1;
         height = Bits(16) + 1;
         if (width < 16 || height < 16 || width > 1920 || height > 1920 || width % 8 != 0 || height % 8 != 0 ||
@@ -324,9 +339,7 @@ public class AvifDecoder : UdonSharpBehaviour
         Expect(0, 1);
         if (subsampleChroma) Expect(0, 1);
         Expect(1, 1);
-        Expect(1, 8);
-        Expect(13, 8);
-        Expect(6, 8);
+        Expect(0x010d06, 24); // Primaries, transfer and matrix.
         Expect(1, 1);
         if (subsampleChroma) Expect(0, 2);
         Expect(0, 1);
@@ -362,12 +375,7 @@ public class AvifDecoder : UdonSharpBehaviour
             Expect(1, 1);
             Expect(112, 7);
         }
-        Expect(0, 1);
-        Expect(0, 2);
-        Expect(0, 6);
-        Expect(0, 6);
-        Expect(0, 3);
-        Expect(0, 1);
+        Expect(0, 19); // No quantization matrices, segmentation, delta Q or loop filtering.
         Expect(1, 2);
         Expect(0, 2);
         Expect(26, 6);
@@ -385,82 +393,57 @@ public class AvifDecoder : UdonSharpBehaviour
     private void BeginReconstruction()
     {
         int atlasRows = blockRows * (subsampleChroma ? 12 : 24);
-        quant = CodecBuffers.Surface(quant, width, atlasRows, RenderTextureFormat.ARGB32);
         recon = CodecBuffers.Surface(recon, width, atlasRows, RenderTextureFormat.ARGB32);
-        filtered = CodecBuffers.Surface(filtered, width, atlasRows, RenderTextureFormat.ARGB32);
+        predicted = CodecBuffers.Surface(predicted, width, atlasRows, RenderTextureFormat.ARGB32);
         mode = CodecBuffers.Surface(mode, blockColumns, blockRows, RenderTextureFormat.ARGB32);
         uvMode = CodecBuffers.Surface(uvMode, blockColumns, blockRows, RenderTextureFormat.ARGB32);
-        scratch = CodecBuffers.Surface(scratch, blockColumns * 16, blockRows, RenderTextureFormat.ARGBFloat);
-        if (!subsampleChroma)
-            chromaScratch = CodecBuffers.Surface(chromaScratch, blockColumns * 32, blockRows,
-                                                 RenderTextureFormat.ARGBFloat);
+        inverseRows = CodecBuffers.Surface(inverseRows, blockColumns * (subsampleChroma ? 24 : 48),
+                                          blockRows, RenderTextureFormat.ARGBFloat);
         output = CodecBuffers.Surface(output, width, height, RenderTextureFormat.ARGB32, true);
         material.SetInt("_Chroma444", subsampleChroma ? 0 : 1);
         material.SetVector("_PhotoSize", new Vector4(width, height, blockColumns, blockRows));
         material.SetVector("_AtlasSize", new Vector4(width, atlasRows, 0, 0));
-        material.SetVector("_PackedSize", new Vector4(packets.width, packets.height, 0, 0));
-        material.SetTexture("_DecodedTex", packets);
+        // blockLimit is a multiple of 64, hence an even number of 16-block swaps.
+        material.SetInt("_StateRows", stateRows);
+        material.SetTexture("_EvenPackets", stateB);
+        material.SetTexture("_OddPackets", stateA);
         material.SetInt("_QuantDc", dcQuant[quantizerIndex]);
         material.SetInt("_QuantAc", acQuant[quantizerIndex]);
-        material.SetInt("_QuantUvDc", dcQuant[Mathf.Clamp(quantizerIndex - 16, 0, 255)]);
-        material.SetInt("_QuantUvAc", acQuant[Mathf.Clamp(quantizerIndex - 16, 0, 255)]);
-        material.SetTexture("_QuantTex", quant);
+        int uvIndex = Mathf.Max(0, quantizerIndex - 16);
+        material.SetInt("_QuantUvDc", dcQuant[uvIndex]);
+        material.SetInt("_QuantUvAc", acQuant[uvIndex]);
         material.SetTexture("_ReconTex", recon);
+        material.SetTexture("_Predicted", predicted);
         material.SetTexture("_ModeTex", mode);
         material.SetTexture("_UvModeTex", uvMode);
-        material.SetTexture("_CflTex", uvMode);
-        material.SetTexture("_OptimizedTex", scratch);
+        material.SetTexture("_OptimizedTex", inverseRows);
         material.SetInt("_DecodeChroma", 0);
-        VRCGraphics.Blit(Texture2D.blackTexture, mode, material, 17);
+        VRCGraphics.Blit(Texture2D.blackTexture, mode, material, ModesPass);
         material.SetInt("_DecodeChroma", 1);
-        VRCGraphics.Blit(Texture2D.blackTexture, uvMode, material, 17);
-        VRCGraphics.Blit(Texture2D.blackTexture, recon);
-        data = null;
-        stage = 1;
+        VRCGraphics.Blit(Texture2D.blackTexture, uvMode, material, ModesPass);
+        VRCGraphics.Blit(Texture2D.blackTexture, inverseRows, material, RowsPass);
+        stage = ReconstructionStage;
         diagonal = 0;
     }
     private void Reconstruct()
     {
-        // Per-instance material properties are set before each submission so duplicated decoders cannot mix
-        // inputs.
-        material.SetInt("_Chroma444", subsampleChroma ? 0 : 1);
-        material.SetVector("_PhotoSize", new Vector4(width, height, blockColumns, blockRows));
-        material.SetVector("_AtlasSize", new Vector4(width, blockRows * (subsampleChroma ? 12 : 24), 0, 0));
-        material.SetVector("_PackedSize", new Vector4(packets.width, packets.height, 0, 0));
-        material.SetTexture("_DecodedTex", packets);
-        material.SetTexture("_QuantTex", quant);
-        material.SetTexture("_ReconTex", recon);
-        material.SetTexture("_ModeTex", mode);
-        material.SetTexture("_UvModeTex", uvMode);
-        material.SetTexture("_CflTex", uvMode);
-        material.SetTexture("_OptimizedTex", scratch);
-        material.SetInt("_QuantDc", dcQuant[quantizerIndex]);
-        material.SetInt("_QuantAc", acQuant[quantizerIndex]);
-        material.SetInt("_QuantUvDc", dcQuant[Mathf.Clamp(quantizerIndex - 16, 0, 255)]);
-        material.SetInt("_QuantUvAc", acQuant[Mathf.Clamp(quantizerIndex - 16, 0, 255)]);
-        int diagonals = blockColumns + 2 * blockRows - 2;
-        for (int i = 0; i < Mathf.Max(1, diagonalsPerFrame) && diagonal < diagonals; i++, diagonal++)
+        // Chroma trails luma by one diagonal so CfL always reads completed luma.
+        int diagonals = blockColumns + 2 * blockRows - 1;
+        int stop = diagonal + Mathf.Clamp(diagonalsPerFrame, 1, diagonals - diagonal);
+        Texture blank = Texture2D.blackTexture;
+        for (; diagonal < stop; diagonal++)
         {
             material.SetInt("_Diagonal", diagonal);
-            for (int plane = 0; plane < 2; plane++)
-            {
-                material.SetInt("_ChromaStage", plane);
-                RenderTexture work = !subsampleChroma && plane != 0 ? chromaScratch : scratch;
-                material.SetTexture("_OptimizedTex", work);
-                VRCGraphics.Blit(Texture2D.blackTexture, quant, material, 18);
-                VRCGraphics.Blit(Texture2D.blackTexture, work, material, 15);
-                VRCGraphics.Blit(Texture2D.blackTexture, recon, material, 2);
-            }
+            VRCGraphics.Blit(blank, predicted, material, PredictPass);
+            VRCGraphics.Blit(blank, recon, material, CommitPass);
         }
         progress = .75f + .25f * diagonal / diagonals;
         if (diagonal < diagonals) return;
-        VRCGraphics.Blit(Texture2D.blackTexture, mode, material, 9);
-        VRCGraphics.Blit(recon, filtered, material, 10);
-        material.SetTexture("_ReconTex", filtered);
-        VRCGraphics.Blit(Texture2D.blackTexture, output, material, 19);
+        VRCGraphics.Blit(blank, mode, material, DirectionPass);
+        VRCGraphics.Blit(blank, output, material, RgbPass);
         // Fence the final RGB pass before publishing completion; pixels stay on the GPU.
         VRCGraphics.Blit(output, status);
-        stage = 2;
+        stage = OutputStage;
         readbackPending = true;
         VRCAsyncGPUReadback.Request(status, 0, TextureFormat.RGBA32, this);
     }
@@ -473,8 +456,8 @@ public class AvifDecoder : UdonSharpBehaviour
             Destroy(entropyMaterial);
         }
         if (upload) Destroy(upload);
-        CodecBuffers.Release(new RenderTexture[] { stateA, stateB, packets, status, quant, recon, filtered,
-                                                   mode, uvMode, scratch, chromaScratch, output });
+        CodecBuffers.Release(new RenderTexture[] { stateA, stateB, status, recon, predicted, mode,
+                                                   uvMode, inverseRows, output });
     }
 }
 }

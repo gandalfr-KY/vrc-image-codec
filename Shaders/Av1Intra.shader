@@ -11,6 +11,8 @@ Shader "VrcImageCodec/AV1 Intra"
   Texture2D<float4> _MainTex,_ReconTex,_QuantTex,_SourceTex,_ModeTex,_CflTex,_OptimizedTex,_CandidateTex,_UvCandidates,_UvModeTex,_ModeCosts,_Shortlist,_SourceYuvTex;
   float4 _AtlasSize,_PhotoSize,_PackedSize;
   int _Chroma444;
+  Texture2D<float4> _EvenPackets, _OddPackets, _Predicted;
+  int _StateRows, _DecodeChroma;
   int SampleCount(){return _Chroma444!=0?192:96;}
   int TileRows(){return _Chroma444!=0?24:12;}
   int PacketCount(){return _Chroma444!=0?195:99;}
@@ -204,7 +206,7 @@ float4 chromaCandidate(v2f_img i):SV_Target{
  int2 p=min((int2)(i.uv*float2(_PhotoSize.z*8,_PhotoSize.w)),int2(_PhotoSize.z*8-1,_PhotoSize.w-1));
  int2 xy=int2(p.x/8,p.y);if(xy.x+2*xy.y!=_Diagonal)return 0;
  int mode=uvModes[p.x%8];if(mode!=0&&mode!=13&&(xy.x==0||xy.y==0))return float4(1e30,0,0,0);
- int block=xy.y*(int)_PhotoSize.z+xy.x,average=lumaAverage(block);
+ int block=xy.y*(int)_PhotoSize.z+xy.x,average=mode==13?lumaAverage(block):0;
  int2 alphas=(int2)round(_CflTex.Load(int3(xy,0)).rg*255)-16;
  if(mode==13&&alphas.x==0&&alphas.y==0)return float4(1e30,0,0,0);
  float distortion=0,rate=mode==0?1:mode==13?4+firstbithigh(abs(alphas.x)+1)+firstbithigh(abs(alphas.y)+1):4;
@@ -230,7 +232,7 @@ float4 selectChroma(v2f_img i):SV_Target{
    if(plane==0)mode+=16*(int)round(_ModeTex.Load(int3(xy,0)).g*255);
    int dc=dcPrediction(block,plane,n,xy);
    int alpha=0,average=0;int uvMode=plane==0?0:(int)round(_UvModeTex.Load(int3(xy,0)).b*255);
-   if(plane!=0){float4 alphas=_CflTex.Load(int3(xy,0));alpha=(int)floor((plane==1?alphas.r:alphas.g)*255+.5)-16;average=lumaAverage(block);}
+   if(uvMode==13){float4 alphas=_CflTex.Load(int3(xy,0));alpha=(int)floor((plane==1?alphas.r:alphas.g)*255+.5)-16;average=lumaAverage(block);}
    if(plane==0){float4 values=_OptimizedTex.Load(int3(xy.x*16+local/4,xy.y,0));return packInt((int)round(values[local%4]),predictor(block,8,0,mode,local/8,local%8,dc),local==1?(mode>>4):(mode&15)+16*(int)round(_ModeTex.Load(int3(xy,0)).b*255));}
    if(plane!=0&&_Chroma444!=0){
     float4 values=_OptimizedTex.Load(int3(xy.x*32+(plane-1)*16+local/4,xy.y,0));
@@ -241,18 +243,23 @@ float4 selectChroma(v2f_img i):SV_Target{
    }
    return 0; // Both luma and chroma return above.
   }
+  int inverseColumn(int2 xy,int plane,int n,int local,bool decoding){
+   int txType=plane==0?(int)round(_ModeTex.Load(int3(xy,0)).b*255):uvType((int)round(_UvModeTex.Load(int3(xy,0)).b*255));
+   int row=local/n,col=local%n,v[8];
+   int stride=decoding?SampleCount()/4:(_Chroma444!=0&&plane!=0?32:16);
+   int offset=decoding?PlaneOffset(plane)/4:(plane==0?0:(plane-1)*(_Chroma444!=0?16:4));
+   [loop]for(int r=0;r<n;r++){
+    int k=r*n+col;
+    v[r]=(int)round(_OptimizedTex.Load(int3(xy.x*stride+offset+k/4,xy.y,0))[k%4]);
+   }
+   if(n==8){if(txType==4){[unroll]for(int z=0;z<8;z++)v[z]*=2;}else if(txType==1||txType==3)inv_adst8(v,12,16);else inv_dct8(v,12,16);}else {if(txType==1||txType==3)inv_adst4(v,12,16);else inv_dct4(v,12,16);}
+   return (v[row]+8)>>4;
+  }
   float4 reconstructPixel(v2f_img i):SV_Target{
    int index=indexAt(i.uv),block,plane,n,local;int2 xy;identify(index,block,plane,n,local,xy);
    if(xy.y>=(int)_PhotoSize.w||xy.x+2*xy.y!=_Diagonal||(((_ChromaStage==0&&plane!=0)||(_ChromaStage==1&&plane==0))))discard;
-   int txType=plane==0?(int)round(_ModeTex.Load(int3(xy,0)).b*255):uvType((int)round(_UvModeTex.Load(int3(xy,0)).b*255));
-   int row=local/n,col=local%n,v[8];
-   [loop]for(int r=0;r<n;r++){
-    int k=r*n+col;int texel=plane==0?k/4:(plane-1)*(_Chroma444!=0?16:4)+k/4;
-    v[r]=(int)round(_OptimizedTex.Load(int3(xy.x*(_Chroma444!=0&&plane!=0?32:16)+texel,xy.y,0))[k%4]);
-   }
-   if(n==8){if(txType==4){[unroll]for(int z=0;z<8;z++)v[z]*=2;}else if(txType==1||txType==3)inv_adst8(v,12,16);else inv_dct8(v,12,16);}else {if(txType==1||txType==3)inv_adst4(v,12,16);else inv_dct4(v,12,16);}
    int pred=(int)floor(atIndex(_QuantTex,index).b*255+.5);
-   return float4(clamp(pred+((v[row]+8)>>4),0,255)/255.,0,0,1);
+   return float4(clamp(pred+inverseColumn(xy,plane,n,local,false),0,255)/255.,0,0,1);
   }
   // Packing and coefficient contexts follow the original byte layout.
   static const int scan4[16]={0,1,4,8,5,2,3,6,9,12,13,10,7,11,14,15};
@@ -336,12 +343,16 @@ int cdefPixel(int2 p){
  if(any(p<0)||p.x>=(int)_PhotoSize.x||p.y>=(int)_PhotoSize.y)return 30000;
  int block=(p.y/8)*(int)_PhotoSize.z+p.x/8;return rawAt(block,(p.y%8)*8+p.x%8);
 }
-bool omittedBlock(int block){
- [loop]for(int k=0;k<SampleCount();k++)if(coefficient(block*SampleCount()+k)!=0)return false;return true;
+// A packet holds two mode cells followed by signed coefficient vectors.
+// The matching GS writes the two four-column halves into opposite atlases.
+float4 decodedCell(int2 xy,int cell){
+ int packet=(xy.y*(((int)_PhotoSize.z+7)/8)+xy.x/8)*4+(xy.x&3);
+ int index=_StateRows*1024+packet*(2+SampleCount()/4)+cell;
+ return (xy.x&4)==0?CodecCell(_EvenPackets,index):CodecCell(_OddPackets,index);
 }
 float4 cdefDirection(v2f_img input):SV_Target{
  int2 xy=min((int2)(input.uv*_PhotoSize.zw),(int2)_PhotoSize.zw-1);int block=xy.y*(int)_PhotoSize.z+xy.x;
- if(omittedBlock(block))return float4(0,0,0,1);
+ if(decodedCell(xy,0).w!=0)return float4(0,0,0,1);
  int partial[120],cost[8];[loop]for(int k=0;k<120;k++)partial[k]=0;[unroll]for(int k=0;k<8;k++)cost[k]=0;
  static const int divisor[9]={0,840,420,280,210,168,140,120,105};
  [loop]for(int r=0;r<8;r++){[loop]for(int c=0;c<8;c++){
@@ -369,10 +380,9 @@ static const int2 cdefOffsets[16]={int2(1,-1),int2(2,-2),int2(1,0),int2(2,-1),in
 int cdefConstrain(int difference,int strength){
  if(strength==0)return 0;int v=abs(difference),shift=max(0,4-firstbithigh(strength));return (difference<0?-1:1)*min(v,max(0,strength-(v>>shift)));
 }
-float4 cdefFilter(v2f_img input):SV_Target{
- int index=indexAt(input.uv),block,plane,n,local;int2 xy;identify(index,block,plane,n,local,xy);
- if(plane!=0||xy.y>=(int)_PhotoSize.w||_ModeTex.Load(int3(xy,0)).b==0)return atIndex(_MainTex,index);
- int2 pixel=xy*8+int2(local%8,local/8),params=(int2)round(_ModeTex.Load(int3(xy,0)).rg*255);
+int filteredLuma(int2 pixel,int block,int local){
+ int3 params=(int3)round(_ModeTex.Load(int3(pixel/8,0)).rgb*255);
+ if(params.z==0)return rawAt(block,local);
  int dir=params.x,strength=params.y,x=cdefPixel(pixel),sum=0,lo=x,hi=x;
  [unroll]for(int k=0;k<2;k++){
   [unroll]for(int sign=-1;sign<=1;sign+=2){
@@ -382,7 +392,7 @@ float4 cdefFilter(v2f_img input):SV_Target{
   }
  }
  int value=x+((8+sum-(sum<0?1:0))>>4);if(strength!=0)value=clamp(value,lo,hi);
- return float4(value/255.,0,0,1);
+ return value;
 }
 
   float4 predictionCost(v2f_img input):SV_Target{
@@ -444,13 +454,19 @@ float4 cdefFilter(v2f_img input):SV_Target{
    int block=xy.y*(int)_PhotoSize.z+xy.x,plane=1+slot/4;
    int mode=(int)round(_UvModeTex.Load(int3(xy,0)).b*255);
    int alpha=(int)round(_CflTex.Load(int3(xy,0))[plane-1]*255)-16;
-   int t[16],q[16];uvTransform(block,xy,plane,mode,alpha,lumaAverage(block),t);OptimizeUv(t,plane,q);
+   int t[16],q[16];uvTransform(block,xy,plane,mode,alpha,mode==13?lumaAverage(block):0,t);OptimizeUv(t,plane,q);
    int at=(slot%4)*4;return float4(q[at],q[at+1],q[at+2],q[at+3]);
   }
   // AV1 8-bit inverse transforms clip intermediate values to signed 16 bits.
   // Smaller stage bounds incorrectly saturate valid high-quantizer input.
   // Save the first inverse-transform dimension, including original rounding.
   // The existing optimized-coefficient buffer is no longer needed at this stage.
+  float4 inverseRow(inout int v[8],int n,int tx,int at){
+   if(n==8){if(tx==4){[unroll]for(int z=0;z<8;z++)v[z]*=2;}else if(tx==2||tx==3)inv_adst8(v,12,16);else inv_dct8(v,12,16);}
+   else {if(tx==2||tx==3)inv_adst4(v,12,16);else inv_dct4(v,12,16);}
+   float4 values=float4(v[at],v[at+1],v[at+2],v[at+3]);
+   if(n==8)values=floor((values+1)/2);return clamp(values,-32768,32767);
+  }
   float4 inverseRows(v2f_img i):SV_Target{
    int span=_Chroma444!=0&&_ChromaStage!=0?32:16,perPlane=_Chroma444!=0?16:4;
    int2 p=min((int2)(i.uv*float2(_PhotoSize.z*span,_PhotoSize.w)),int2(_PhotoSize.z*span-1,_PhotoSize.w-1));
@@ -463,10 +479,7 @@ float4 cdefFilter(v2f_img input):SV_Target{
    [loop]for(int c=0;c<n;c++){
     int k=row*n+c;v[c]=clamp(unpackInt(atIndex(_QuantTex,offset+k))*StepBase(plane,k),-32768,32767);
    }
-   if(n==8){if(tx==4){[unroll]for(int z=0;z<8;z++)v[z]*=2;}else if(tx==2||tx==3)inv_adst8(v,12,16);else inv_dct8(v,12,16);}
-   else {if(tx==2||tx==3)inv_adst4(v,12,16);else inv_dct4(v,12,16);}
-   int at=local%n;float4 values=float4(v[at],v[at+1],v[at+2],v[at+3]);
-   if(n==8)values=floor((values+1)/2);return clamp(values,-32768,32767);
+   return inverseRow(v,n,tx,local%n);
   }
   float4 cflCosts(v2f_img i):SV_Target{
    int2 p=min((int2)(i.uv*float2(_PhotoSize.z*51,_PhotoSize.w)),int2(_PhotoSize.z*51-1,_PhotoSize.w-1));
@@ -475,38 +488,56 @@ float4 cdefFilter(v2f_img input):SV_Target{
    int block=xy.y*(int)_PhotoSize.z+xy.x,average=lumaAverage(block),alpha=slot-16;
    return float4(cflTrialCost(block,xy,1,alpha,average),cflTrialCost(block,xy,2,alpha,average),0,0);
   }
-  // Decoder input keeps signed coefficients in little-endian RG, with one upload per image.
-  Texture2D<float4> _DecodedTex;
-  int _DecodeChroma;
-  float4 decodedAt(int index){return _DecodedTex.Load(int3(index%(int)_PackedSize.x,index/(int)_PackedSize.x,0));}
   float4 decodedModes(v2f_img i):SV_Target{
-   int2 p=min((int2)(i.uv*_PhotoSize.zw),(int2)_PhotoSize.zw-1);
-   int block=p.y*(int)_PhotoSize.z+p.x;
-   int4 y=(int4)round(decodedAt(block*PacketCount())*255.);
-   int4 u=(int4)round(decodedAt(block*PacketCount()+HeaderOffset(1))*255.);
-   int4 v=(int4)round(decodedAt(block*PacketCount()+HeaderOffset(2))*255.);
-   if(_DecodeChroma!=0)return float4(u.z,v.z,u.w,255)/255.;
-   return float4(y.z,y.w>>3,y.w&7,255)/255.;
+   return decodedCell((int2)i.pos.xy,_DecodeChroma)/255.;
   }
-  float4 decodedQuant(v2f_img i):SV_Target{
+  // Row transforms do not depend on prediction. Evaluate the whole image once.
+  float4 decodedRows(v2f_img i):SV_Target{
+   int2 p=(int2)i.pos.xy;
+   int span=SampleCount()/4,slot=p.x%span;
+   int2 xy=int2(p.x/span,p.y);
+   int plane=slot<16?0:slot<PlaneOffset(2)/4?1:2;
+   int n=PlaneSize(plane),local=slot*4-PlaneOffset(plane);
+   int tx=plane==0?(int)round(_ModeTex.Load(int3(xy,0)).b*255):uvType((int)round(_UvModeTex.Load(int3(xy,0)).b*255));
+   int first=slot-(local%n)/4,v[8];
+   [loop]for(int c=0;c<n;c+=4){
+    int4 q=(int4)decodedCell(xy,2+first+c/4);
+    [unroll]for(int k=0;k<4;k++)
+     v[c+k]=clamp(q[k]*StepBase(plane,local-local%n+c+k),-32768,32767);
+   }
+   return inverseRow(v,n,tx,local%n);
+  }
+  // Luma at d and chroma at d-1 share one strip. Commit separately to avoid
+  // sampling a render target while writing its reconstructed neighbours.
+  v2f_img vertDecodeWave(appdata_img v){
+   v2f_img o=vert_img(v);
+   float x=(_Diagonal-1+4*o.uv.x-2*o.uv.y*_PhotoSize.w)/_PhotoSize.z;
+   o.uv.x=x;o.pos.x=(2*x-1)*o.pos.w;return o;
+  }
+  float4 decodeWave(v2f_img i,bool commit){
    int index=indexAt(i.uv),block,plane,n,local;int2 xy;identify(index,block,plane,n,local,xy);
-   if(xy.y>=(int)_PhotoSize.w||xy.x+2*xy.y!=_Diagonal||(_ChromaStage==0?plane!=0:plane==0))discard;
-   int planeOffset=HeaderOffset(plane);
-   int2 bytes=(int2)round(decodedAt(block*PacketCount()+planeOffset+1+local).rg*255.);
-   int coefficient=((bytes.x+(bytes.y<<8))<<16)>>16;
+   if(xy.x+2*xy.y+(plane!=0?1:0)!=_Diagonal)discard;
+   if(commit)return atIndex(_Predicted,index);
    int dc=dcPrediction(block,plane,n,xy),pred;
-   if(plane==0){int2 code=(int2)round(_ModeTex.Load(int3(xy,0)).rg*255.);pred=predictor(block,8,0,code.x+(code.y<<4),local/8,local%8,dc);}
-   else if(_Chroma444!=0)pred=dc;
-   else{int uv=(int)round(_UvModeTex.Load(int3(xy,0)).b*255.);int alpha=(int)round(_CflTex.Load(int3(xy,0))[plane-1]*255.)-16;pred=uvPredict(block,xy,plane,uv,local/4,local%4,dc,alpha,lumaAverage(block));}
-   return packInt(coefficient,pred,0);
+   if(plane==0){
+    int2 code=(int2)round(_ModeTex.Load(int3(xy,0)).rg*255.);
+    pred=predictor(block,8,0,code.x+(code.y<<4),local/8,local%8,dc);
+   }else if(_Chroma444!=0)pred=dc;
+   else{
+    int3 uv=(int3)round(_UvModeTex.Load(int3(xy,0)).rgb*255.);
+    pred=uvPredict(block,xy,plane,uv.z,local/4,local%4,dc,uv[plane-1]-16,uv.z==13?lumaAverage(block):0);
+   }
+   return float4(clamp(pred+inverseColumn(xy,plane,n,local,true),0,255)/255.,0,0,1);
   }
+  float4 decodedPrediction(v2f_img i):SV_Target{return decodeWave(i,false);}
+  float4 commitPrediction(v2f_img i):SV_Target{return decodeWave(i,true);}
   float4 decodedRgb(v2f_img i):SV_Target{
    // AVIF rows are top-first; Unity display textures are bottom-first.
    // Blit UV orientation differs between Editor and VRChat, so convert raster Y explicitly.
    int2 pixel=min((int2)i.pos.xy,(int2)_PhotoSize.xy-1);
    pixel.y=(int)_PhotoSize.y-1-pixel.y;
    int block=(pixel.y/8)*(int)_PhotoSize.z+pixel.x/8;
-   float y=rawAt(block,(pixel.y%8)*8+pixel.x%8)/255.;
+   float y=filteredLuma(pixel,block,(pixel.y%8)*8+pixel.x%8)/255.;
    int cp=_Chroma444!=0?(pixel.y%8)*8+pixel.x%8:((pixel.y%8)/2)*4+(pixel.x%8)/2;
    float u=(rawAt(block,PlaneOffset(1)+cp)-128)/255.;
    float v=(rawAt(block,PlaneOffset(2)+cp)-128)/255.;
@@ -569,8 +600,8 @@ float4 cdefFilter(v2f_img input):SV_Target{
    ENDCG }
   Pass { CGPROGRAM
    #pragma target 5.0
-   #pragma vertex vert_img
-   #pragma fragment cdefFilter
+   #pragma vertex vertDecodeWave
+   #pragma fragment commitPrediction
    ENDCG }
   Pass { CGPROGRAM
    #pragma target 5.0
@@ -609,13 +640,18 @@ float4 cdefFilter(v2f_img input):SV_Target{
    ENDCG }
   Pass { CGPROGRAM
    #pragma target 5.0
-   #pragma vertex vertWave
-   #pragma fragment decodedQuant
+   #pragma vertex vertDecodeWave
+   #pragma fragment decodedPrediction
    ENDCG }
   Pass { CGPROGRAM
    #pragma target 5.0
    #pragma vertex vert_img
    #pragma fragment decodedRgb
+   ENDCG }
+  Pass { CGPROGRAM
+   #pragma target 5.0
+   #pragma vertex vert_img
+   #pragma fragment decodedRows
    ENDCG }
  }
 }

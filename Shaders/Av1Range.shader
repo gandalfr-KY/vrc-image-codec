@@ -61,18 +61,24 @@ void EmitDigit(uint digit)
 }
 uint ReadToken(int index)
 {
-    uint4 b = (uint4)round(_Tokens.Load(int3(index & 1023, index >> 10, 0)) * 255);
-    return b.x | (b.y << 8) | (b.z << 16) | (b.w << 24);
+    return (uint)_Tokens.Load(int3(index & 1023, index >> 10, 0)).r;
 }
 
 void FlushRange(int shift)
 {
-    int bytes = (rangeCount >> 3) + 1, keep = rangeCount - shift + 24 - (bytes << 3);
-    uint2 emitted = ShiftRight64(low, keep);
-    low &= Mask64(keep);
-    [loop] for (int i = bytes - 1; i >= 0; i--)
-        EmitDigit(ShiftRight64(emitted, 8 * i).x & (i == bytes - 1 ? 511u : 255u));
-    rangeCount = keep + shift - 24;
+    int bytes = (rangeCount >> 3) + 1, keep = (rangeCount & 7) + 16 - shift;
+    // Checkpoint replays and suffixes before the target need only the cursor.
+    if (wanted < 0 || outputAt + bytes <= wanted)
+        outputAt += bytes;
+    else
+    {
+        uint2 emitted = ShiftRight64(low, keep);
+        [loop] for (int i = bytes - 1; i >= 0; i--)
+            EmitDigit(ShiftRight64(emitted, 8 * i).x & (i == bytes - 1 ? 511u : 255u));
+    }
+    // Normalization shifts by at most 13, so keep is always in [3,23].
+    low = uint2(low.x & ((1u << keep) - 1u), 0);
+    rangeCount -= bytes << 3;
 }
 
 void InitializeRange(int target)
@@ -86,23 +92,16 @@ void InitializeRange(int target)
 }
 void EncodeSymbol(uint token)
 {
-    uint a = token & 1023u, b = (token >> 10) & 1023u, tail = (token >> 20) & 31u;
-    if (a == 1023u)
-        range -= ((range >> 8) * b >> 1) + 4u * (tail - 1u);
-    else
-    {
-        uint hi = ((range >> 8) * a >> 1) + 4u * tail, loBound = ((range >> 8) * b >> 1) + 4u * (tail - 1u);
-        low = Add64(low, range - hi);
-        range = hi - loBound;
-    }
-    if (range < 32768)
-    {
-        int shift = 15 - firstbithigh(range);
-        rangeCount += shift;
-        if (rangeCount >= 40) FlushRange(shift);
-        low = ShiftLeft64(low, shift);
-        range <<= shift;
-    }
+    uint a = token & 1023u, b = (token >> 10) & 1023u, tail = token >> 20;
+    uint hi = a == 1023u ? range : ((range >> 8) * a >> 1) + 4u * (tail + 1u);
+    uint lo = ((range >> 8) * b >> 1) + 4u * tail;
+    low = Add64(low, range - hi);
+    range = hi - lo;
+    int shift = 15 - firstbithigh(range);
+    rangeCount += shift;
+    if (rangeCount >= 40) FlushRange(shift);
+    low = ShiftLeft64(low, shift);
+    range <<= shift;
 }
 void FinishRange()
 {
@@ -128,7 +127,15 @@ float4 WriteCheckpoints(v2f_img pixel) : SV_Target
     if (slot > (count + 2047) / 2048) return 0;
     int stop = min(slot * 2048, count);
     InitializeRange(-100);
-    [loop] for (int i = 0; i < stop; i++) EncodeSymbol(ReadToken(i));
+    // Fetch independent tokens together before the serial arithmetic chain.
+    int i = 0;
+    [loop] for (; i + 8 <= stop; i += 8)
+    {
+        uint tokens[8];
+        [unroll] for (int k = 0; k < 8; k++) tokens[k] = ReadToken(i + k);
+        [unroll] for (int j = 0; j < 8; j++) EncodeSymbol(tokens[j]);
+    }
+    [loop] for (; i < stop; i++) EncodeSymbol(ReadToken(i));
     if ((record & 1) == 0) return float4(low.x & 65535u, low.x >> 16, low.y & 65535u, low.y >> 16);
     return float4(range, rangeCount, outputAt, stop);
 }
@@ -236,7 +243,7 @@ float4 WriteAvif(v2f_img pixel) : SV_Target
     int word = (int)id.y * _ByteTextureWidth + (int)id.x, length = (int)_Counts.Load(int3(0, 0, 0)).r;
     int payload = length + (int)_HeaderPatch.w, page = payload >= 2097152 ? 3 : payload >= 16384 ? 2 : payload >= 128 ? 1 : 0;
     int headerLength = (int)_HeaderSizes[page], total = headerLength + length;
-    if (word == 0) return float4(total & 255, (total >> 8) & 255, (total >> 16) & 255, (total >> 24) & 255) / 255.;
+    if (word == 0) return CodecBytes(total);
     int at = (word - 1) * 4;
     if (at >= total) return 0;
     return float4(AssembleByte(at, length, page, headerLength),

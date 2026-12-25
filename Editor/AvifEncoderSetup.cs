@@ -67,7 +67,7 @@ public static class AvifEncoderSetup
                                 : load == AvifProcessingLoad.Fast ? 4
                                                                   : 2;
         decoder.diagonalsPerFrame = load == AvifProcessingLoad.Gentle ? 4
-                                    : load == AvifProcessingLoad.Fast ? 16
+                                    : load == AvifProcessingLoad.Fast ? 32
                                                                       : 8;
         ConfigureGpuDecoder(decoder);
         UdonSharpEditorUtility.CopyProxyToUdon(decoder);
@@ -95,7 +95,7 @@ public static class AvifEncoderSetup
         encoder.height = h;
         encoder.quality = q;
         gpu.diagonalsPerFrame = load == AvifProcessingLoad.Gentle ? 2
-                                : load == AvifProcessingLoad.Fast ? 8
+                                : load == AvifProcessingLoad.Fast ? 16
                                                                   : 4;
         gpu.width = w;
         gpu.height = h;

@@ -14,7 +14,7 @@ public class AvifGpuTransform : UdonSharpBehaviour
     // Keep these aligned with the pass order in Av1Intra.shader.
     private const int PredictionPass = 0, QuantizePass = 1, ReconstructPass = 2, PackPass = 3;
     private const int CflPass = 4, OptimizePass = 5, CandidatePass = 6, UvCandidatePass = 7, UvModePass = 8;
-    private const int CdefDirectionPass = 9, CdefFilterPass = 10, PredictionCostPass = 11, ShortlistPass = 12;
+    private const int PredictionCostPass = 11, ShortlistPass = 12;
     private const int PrepareSourcePass = 13, ChromaOptimizePass = 14, InverseRowsPass = 15,
                       CflCostsPass = 16;
     public Material material;
@@ -59,7 +59,7 @@ public class AvifGpuTransform : UdonSharpBehaviour
         CancelTransform();
         // Setup owns intermediate texture layouts; runtime checks only the public input boundary.
         if (!material || !materialSource || !inputTexture || !sourceYuvTexture || !quantizedTexture ||
-            !reconstructionTexture || !filteredTexture || !packedTexture || !modeTexture || !cflTexture ||
+            !reconstructionTexture || !packedTexture || !modeTexture || !cflTexture ||
             !optimizedTexture || !candidateTexture || !chromaCandidateTexture || !chromaModeTexture ||
             !predictionCostTexture || !predictionShortlistTexture || (!subsampleChroma && !chromaTexture) ||
             width < 16 || height < 16 || width > 1920 || height > 1920 || width * height > 2073600 ||
@@ -83,7 +83,6 @@ public class AvifGpuTransform : UdonSharpBehaviour
             predictionShortlistTexture = CodecBuffers.AllocateLike(predictionShortlistTexture);
             quantizedTexture = CodecBuffers.AllocateLike(quantizedTexture);
             reconstructionTexture = CodecBuffers.AllocateLike(reconstructionTexture);
-            filteredTexture = CodecBuffers.AllocateLike(filteredTexture);
             packedTexture = CodecBuffers.AllocateLike(packedTexture);
             sourceYuvTexture = CodecBuffers.AllocateLike(sourceYuvTexture);
             chromaTexture = subsampleChroma ? null : CodecBuffers.AllocateLike(chromaTexture);
@@ -131,38 +130,38 @@ public class AvifGpuTransform : UdonSharpBehaviour
     {
         if (!busy) return;
         float before = Time.realtimeSinceStartup;
+        Texture blank = Texture2D.blackTexture;
         for (int i = 0; i < diagonalsPerFrame && diagonal < diagonals; i++, diagonal++)
         {
             material.SetInt("_ChromaStage", 0);
             material.SetInt("_Diagonal", diagonal);
-            VRCGraphics.Blit(Texture2D.blackTexture, predictionCostTexture, material, PredictionCostPass);
-            VRCGraphics.Blit(Texture2D.blackTexture, predictionShortlistTexture, material, ShortlistPass);
-            VRCGraphics.Blit(Texture2D.blackTexture, candidateTexture, material, CandidatePass);
-            VRCGraphics.Blit(Texture2D.blackTexture, modeTexture, material, PredictionPass);
-            VRCGraphics.Blit(Texture2D.blackTexture, optimizedTexture, material, OptimizePass);
-            QuantizeAndReconstruct(optimizedTexture);
+            VRCGraphics.Blit(blank, predictionCostTexture, material, PredictionCostPass);
+            VRCGraphics.Blit(blank, predictionShortlistTexture, material, ShortlistPass);
+            VRCGraphics.Blit(blank, candidateTexture, material, CandidatePass);
+            VRCGraphics.Blit(blank, modeTexture, material, PredictionPass);
+            VRCGraphics.Blit(blank, optimizedTexture, material, OptimizePass);
+            QuantizeAndReconstruct(blank, optimizedTexture);
 
             if (subsampleChroma)
             {
-                VRCGraphics.Blit(Texture2D.blackTexture, predictionCostTexture, material, CflCostsPass);
-                VRCGraphics.Blit(Texture2D.blackTexture, cflTexture, material, CflPass);
-                VRCGraphics.Blit(Texture2D.blackTexture, chromaCandidateTexture, material, UvCandidatePass);
-                VRCGraphics.Blit(Texture2D.blackTexture, chromaModeTexture, material, UvModePass);
-                VRCGraphics.Blit(Texture2D.blackTexture, optimizedTexture, material, ChromaOptimizePass);
+                VRCGraphics.Blit(blank, predictionCostTexture, material, CflCostsPass);
+                VRCGraphics.Blit(blank, cflTexture, material, CflPass);
+                VRCGraphics.Blit(blank, chromaCandidateTexture, material, UvCandidatePass);
+                VRCGraphics.Blit(blank, chromaModeTexture, material, UvModePass);
+                VRCGraphics.Blit(blank, optimizedTexture, material, ChromaOptimizePass);
             }
             else
             {
                 material.SetTexture("_OptimizedTex", chromaTexture);
-                VRCGraphics.Blit(Texture2D.blackTexture, chromaTexture, material, ChromaOptimizePass);
+                VRCGraphics.Blit(blank, chromaTexture, material, ChromaOptimizePass);
             }
             material.SetInt("_ChromaStage", 1);
-            QuantizeAndReconstruct(subsampleChroma ? optimizedTexture : chromaTexture);
-            material.SetTexture("_OptimizedTex", optimizedTexture);
+            QuantizeAndReconstruct(blank, subsampleChroma ? optimizedTexture : chromaTexture);
+            if (!subsampleChroma) material.SetTexture("_OptimizedTex", optimizedTexture);
         }
         if (diagonal == diagonals)
         {
-            VRCGraphics.Blit(Texture2D.blackTexture, modeTexture, material, CdefDirectionPass);
-            VRCGraphics.Blit(reconstructionTexture, filteredTexture, material, CdefFilterPass);
+            // CDEF is a display filter. The bitstream uses only the unfiltered prediction residuals.
             VRCGraphics.Blit(quantizedTexture, packedTexture, material, PackPass);
             elapsedSeconds = Time.realtimeSinceStartup - startedAt;
             busy = false;
@@ -172,14 +171,14 @@ public class AvifGpuTransform : UdonSharpBehaviour
         submitCpuSeconds += work;
         maxStepMs = Mathf.Max(maxStepMs, work * 1000);
     }
-    private void QuantizeAndReconstruct(RenderTexture work)
+    private void QuantizeAndReconstruct(Texture blank, RenderTexture work)
     {
         // Each pass samples immutable inputs and writes only its active plane.
         // The scratch surface changes roles only after its previous values
         // have been consumed: optimized coefficients -> inverse rows.
-        VRCGraphics.Blit(Texture2D.blackTexture, quantizedTexture, material, QuantizePass);
-        VRCGraphics.Blit(Texture2D.blackTexture, work, material, InverseRowsPass);
-        VRCGraphics.Blit(Texture2D.blackTexture, reconstructionTexture, material, ReconstructPass);
+        VRCGraphics.Blit(blank, quantizedTexture, material, QuantizePass);
+        VRCGraphics.Blit(blank, work, material, InverseRowsPass);
+        VRCGraphics.Blit(blank, reconstructionTexture, material, ReconstructPass);
     }
 
     private void OnDestroy()
@@ -190,7 +189,7 @@ public class AvifGpuTransform : UdonSharpBehaviour
             new RenderTexture[] { modeTexture, cflTexture, optimizedTexture, candidateTexture,
                                   chromaCandidateTexture, chromaModeTexture, predictionCostTexture,
                                   predictionShortlistTexture, quantizedTexture, reconstructionTexture,
-                                  filteredTexture, packedTexture, sourceYuvTexture, chromaTexture });
+                                  packedTexture, sourceYuvTexture, chromaTexture });
     }
 }
 }

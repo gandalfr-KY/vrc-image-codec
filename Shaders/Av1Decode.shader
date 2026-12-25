@@ -1,11 +1,8 @@
 // Copyright (c) 2001-2016, Alliance for Open Media. All rights reserved.
 // Restricted still-image decoder; AOM range arithmetic, BSD-2-Clause + PATENTS.
-// State atlas: 4096 CDF contexts x 4 float4 cells (last.w = adaptation count),
-// two range/cursor cells, then two neighbor-context cells per 8x8 block.
-// Each 16-block chunk reads immutable state and scatters updates into its copy.
-// Keep state/CDF on GPU; only the final validity flag is read back.
-// D3D11 optimizations are disabled here because FXC rejects valid dynamic-cache GS positions (X4580).
-// Restricted AV1 entropy decoder. AOM range arithmetic, BSD-2-Clause + PATENTS.
+// The top rows hold CDFs, the range cursor and a ring of neighbour contexts.
+// One instanced draw scatters both state changes and coefficient packets. Only
+// state rows are copied between checkpoints. Packet halves survive in place.
 Shader "VrcImageCodec/AV1 Decode"{
 SubShader{Cull Off ZWrite Off ZTest Always
 CGINCLUDE
@@ -13,10 +10,8 @@ CGINCLUDE
 #include "CodecCommon.hlsl"
 #include "UnityCG.cginc"
 Texture2D<float4> _Bytes, _Initial, _State;
-int _ChunkStart, _OutputHeight;
+int _ChunkStart, _OutputHeight, _StateRows;
 int _Start, _End, _Cols, _Rows, _Qctx, _Subsampled, _DisableCdf;
-int PacketWords();
-int PlaneHeader(int plane);
 static uint difference, range;
 static int at, rangeCount, cols, rows, qctx;
 static bool valid, subsampleChroma, disableCdfUpdate;
@@ -24,9 +19,10 @@ static int keys[256], counts[256];
 static int4 models[1024];
 
 static int values[64];
-static int wantedWord;
-static int metaCount, metaKeys[16];
-static float4 metaA[16], metaB[16];
+static int wantedBlock;
+static int4 lumaMode, chromaMode;
+static int coefficients[192];
+static int4 metaA[16], metaB[16];
 static const int locations[25] = {0,  1,  6, 6,  21, 1,  6,  6,  21, 21, 6,  6, 21,
                                   21, 21, 6, 21, 21, 21, 21, 21, 21, 21, 21, 21};
 uint ByteAt(int index)
@@ -82,77 +78,27 @@ int ModelSlot(int context)
     valid = false;
     return 0;
 }
-int MetaSlot(int block)
+// A chunk is an aligned 4x4 square in Morton order. Its top and left
+// neighbours are already local unless the edge crosses a chunk boundary.
+int MetaAddress(int block)
 {
-    int found = -1;
-    [unroll] for (int i = 0; i < 16; i++) if (i < metaCount && metaKeys[i] == block) found = i;
-    return found;
+    // A superblock row spans eight block rows. Retain one extra row for top references.
+    return 16386 + (block % (cols * 9)) * 2;
 }
-float4 Meta(int block, int second)
+int LocalSlot(int bx, int by) { return (by & 3) * 4 + (bx & 3); }
+int4 Neighbour(int bx, int by, bool above, int part)
 {
-    float4 value = StateCell(16386 + block * 2 + second);
-    [unroll] for (int i = 0; i < 16; i++) if (i < metaCount && metaKeys[i] == block)
-    {
-        if (second != 0)
-            value = metaB[i];
-        else
-            value = metaA[i];
-    }
-    return value;
-}
-void SetMeta(int block, int field, int value)
-{
-    int slot = MetaSlot(block);
-    if (slot < 0)
-    {
-        if (metaCount == 16)
-        {
-            valid = false;
-            return;
-        }
-        slot = metaCount++;
-        metaKeys[slot] = block;
-        metaA[slot] = StateCell(16386 + block * 2);
-        metaB[slot] = StateCell(16387 + block * 2);
-    }
-    int k = field % 4;
-    float4 v = metaA[slot];
-    if (field >= 4) v = metaB[slot];
-    v = float4(k == 0 ? value : v.x, k == 1 ? value : v.y, k == 2 ? value : v.z, k == 3 ? value : v.w);
-    if (field < 4)
-        metaA[slot] = v;
-    else
-        metaB[slot] = v;
-}
-int Prediction(int block)
-{
-    return (int)Meta(block, 0).x;
-}
-bool Skipped(int block)
-{
-    return Meta(block, 0).y != 0;
-}
-int Level(int block, int plane)
-{
-    float4 v = Meta(block, 0);
-    if (plane == 2) return (int)Meta(block, 1).x;
-    return (int)v[plane + 2];
-}
-int SignValue(int block, int plane)
-{
-    return (int)Meta(block, 1)[plane + 1];
+    if (above ? by == 0 : bx == 0) return 0;
+    bool local = ((above ? by : bx) & 3) != 0;
+    int x = bx - (above ? 0 : 1), y = by - (above ? 1 : 0);
+    if (!local) return (int4)StateCell(MetaAddress(y * cols + x) + part);
+    int slot = LocalSlot(x, y);
+    return part == 0 ? metaA[slot] : metaB[slot];
 }
 int Cdf(int slot, int j)
 {
     int4 value = models[slot * 4 + j / 4];
     return value[j % 4];
-}
-void SetCdf(int slot, int j, int value)
-{
-    int index = slot * 4 + j / 4;
-    int4 old = models[index];
-    models[index] = int4(j % 4 == 0 ? value : old.x, j % 4 == 1 ? value : old.y, j % 4 == 2 ? value : old.z,
-                         j % 4 == 3 ? value : old.w);
 }
 int Probability(int slot, int symbol)
 {
@@ -177,10 +123,14 @@ int ReadAdaptive(int context, int length)
     if (!disableCdfUpdate)
     {
         int rate = 4 + (counts[slot] >> 4) + (length > 2 ? 1 : 0);
-        [loop] for (int j = 0; j < length; j++)
+        // All coefficient CDFs fit in one vector. Larger alphabets update
+        // up to four groups. Lanes beyond the last threshold are never read.
+        [loop] for (int j = 0; j < length; j += 4)
         {
-            int p = Cdf(slot, j);
-            SetCdf(slot, j, j < symbol ? p - (p >> rate) : p + ((32768 - p) >> rate));
+            int index = slot * 4 + j / 4;
+            int4 p = models[index];
+            models[index] = j + int4(0, 1, 2, 3) < symbol
+                                ? p - (p >> rate) : p + ((32768 - p) >> rate);
         }
         counts[slot] = min(counts[slot] + 1, 32);
     }
@@ -199,20 +149,6 @@ int Bit(int p)
         range = split;
     NormalizeRange();
     return value;
-}
-static uint packet[195];
-void WritePacketByte(int address, int value)
-{
-    int block = address / (PacketWords() * 4);
-    if (block != wantedWord / PacketWords()) return;
-    int word = (address / 4) % PacketWords(), shift = (address % 4) * 8;
-    packet[word] = (packet[word] & ~(255u << shift)) | (((uint)value & 255) << shift);
-}
-void OrPacketByte(int address, int value)
-{
-    int block = address / (PacketWords() * 4);
-    if (block == wantedWord / PacketWords())
-        packet[(address / 4) % PacketWords()] |= ((uint)value & 255) << ((address % 4) * 8);
 }
 static const int scan4[16] = {0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15};
 static const int scan8[64] = {0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 11, 4,  5,
@@ -272,10 +208,8 @@ void Partition8()
 {
     if (ReadAdaptive(0, 3) != 0) valid = false;
 }
-void PredictionModes(int bx, int by)
+void PredictionModes(int block, int slot, int above, int left)
 {
-    int block = by * cols + bx, offset = block * PacketWords() * 4;
-    int above = by > 0 ? Prediction(block - cols) : 0, left = bx > 0 ? Prediction(block - 1) : 0;
     int prediction = ReadAdaptive(3300 + (modeContexts[above] * 5 + modeContexts[left]) * 12, 12);
     int delta = 3;
     if (prediction >= 1 && prediction <= 8) delta = ReadAdaptive(3210 + (prediction - 1) * 6, 6);
@@ -284,9 +218,8 @@ void PredictionModes(int bx, int by)
         valid = false;
         return;
     }
-    SetMeta(block, 0, prediction);
-    WritePacketByte(offset + 2, prediction);
-    WritePacketByte(offset + 3, (delta << 3));
+    metaA[slot].x = prediction;
+    if (block == wantedBlock) lumaMode = int4(prediction, delta, 0, metaA[slot].y);
     int uv = ReadAdaptive(2928 + prediction * 13, 13), au = 0, av = 0;
     if (uv >= 1 && uv <= 8)
         if (ReadAdaptive(3210 + (uv - 1) * 6, 6) != 3) valid = false;
@@ -306,39 +239,26 @@ void PredictionModes(int bx, int by)
         valid = false;
         return;
     }
-    WritePacketByte(offset + 65 * 4 + 2, (au + 16));
-    WritePacketByte(offset + PlaneHeader(2) * 4 + 2, (av + 16));
-    WritePacketByte(offset + 65 * 4 + 3, uv);
-    WritePacketByte(offset + PlaneHeader(2) * 4 + 3, uv);
+    if (block == wantedBlock) chromaMode = int4(au + 16, av + 16, uv, 0);
 }
-int PacketWords()
+void Plane(int block, int slot, int plane, int4 above, int4 left, int4 aboveB, int4 leftB)
 {
-    return subsampleChroma ? 99 : 195;
-}
-int PlaneHeader(int plane)
-{
-    return plane == 0 ? 0 : plane == 1 ? 65 : subsampleChroma ? 82 : 130;
-}
-void Plane(int bx, int by, int plane)
-{
-    int block = by * cols + bx, header = (block * PacketWords() + PlaneHeader(plane)) * 4,
-        offset = header + 4;
-    int tx = plane == 0 || !subsampleChroma ? 1 : 0, pt = plane == 0 ? 0 : 1,
-        total = plane == 0 || !subsampleChroma ? 64 : 16, n = plane == 0 || !subsampleChroma ? 8 : 4,
-        mi = block * 3 + plane;
-
-    [loop] for (int i = 0; i < 64; i++) values[i] = 0;
-    int zeroContext = plane == 0 ? 0
-                                 : 7 + (by > 0 && Level(block - cols, plane) != 0 ? 1 : 0) +
-                                       (bx > 0 && Level(block - 1, plane) != 0 ? 1 : 0);
+    bool large = plane == 0 || !subsampleChroma;
+    int tx = large ? 1 : 0, pt = plane == 0 ? 0 : 1;
+    int total = large ? 64 : 16, n = large ? 8 : 4;
+    int zeroContext = plane == 0 ? 0 : 7 + above[plane + 1] + left[plane + 1];
     if (ReadAdaptive(164 + (qctx * 2 + tx) * 13 + zeroContext, 1) != 0) return;
     if (plane == 0)
     {
-        int type = ReadAdaptive(112 + Prediction(block) * 4, 4);
-        OrPacketByte(header + 3, (type == 0 ? 4 : type == 1 ? 0 : type == 2 ? 3 : type == 3 ? 1 : 2));
+        int type = ReadAdaptive(112 + metaA[slot].x * 4, 4);
+        if (block == wantedBlock)
+            lumaMode.z = type == 0 ? 4 : type == 1 ? 0 : type == 2 ? 3 : type == 3 ? 1 : 2;
     }
+    else if (plane == 1) metaA[slot].z = 1;
+    else metaA[slot].w = 1;
+    [loop] for (int i = 0; i < total; i++) values[i] = 0;
     int eobClass;
-    if (plane == 0 || !subsampleChroma)
+    if (large)
         eobClass = ReadAdaptive(268 + (qctx * 2 + pt) * 6, 6);
     else
         eobClass = ReadAdaptive(316 + (qctx * 2 + pt) * 4, 4);
@@ -346,14 +266,13 @@ void Plane(int bx, int by, int plane)
     if (eobClass > 1)
     {
         int shift = eobClass - 2;
-        int high = ReadAdaptive((plane == 0 || !subsampleChroma ? 348 : 388) +
-                                    (qctx * 2 + pt) * (plane == 0 || !subsampleChroma ? 5 : 3) + shift,
+        int high = ReadAdaptive((large ? 348 : 388) +
+                                    (qctx * 2 + pt) * (large ? 5 : 3) + shift,
                                 1);
         int low = Literal(shift);
         eob += (high << shift) + low;
     }
-    WritePacketByte(header, eob);
-    int family = (qctx * 2 + tx) * 2 + pt, sum = 0;
+    int family = (qctx * 2 + tx) * 2 + pt;
     for (int k = eob - 1; k >= 0 && valid; k--)
     {
         int loc = Scan(k, total), row = loc / n, col = loc % n, mag = 0, brMag = 0;
@@ -399,15 +318,13 @@ void Plane(int bx, int by, int plane)
             }
         }
         values[loc] = value;
-        sum += value;
     }
     for (int k = 0; k < eob && valid; k++)
     {
         int loc = Scan(k, total), value = values[loc], negative = 0;
         if (k == 0 && value != 0)
         {
-            int net =
-                (by > 0 ? SignValue(block - cols, plane) : 0) + (bx > 0 ? SignValue(block - 1, plane) : 0);
+            int net = aboveB[plane] + leftB[plane];
             negative = ReadAdaptive(2796 + (qctx * 2 + pt) * 3 + (net == 0 ? 0 : net < 0 ? 1 : 2), 1);
         }
         if (k > 0 && value != 0) negative = Bit(16384);
@@ -415,20 +332,25 @@ void Plane(int bx, int by, int plane)
         {
             int extra = Golomb();
             value += extra;
-            sum += extra;
             if (value > 32767)
             {
                 valid = false;
                 break;
             }
         }
-        int signedValue = negative != 0 ? -value : value, p = offset + loc * 4;
-        WritePacketByte(p, (signedValue & 255));
-        WritePacketByte(p + 1, ((signedValue >> 8) & 255));
-        if (k == 0) SetMeta(block, 5 + plane, value == 0 ? 0 : negative != 0 ? -1 : 1);
+        if (block == wantedBlock)
+        {
+            int offset = plane == 0 ? 0 : 64 + (plane - 1) * total;
+            coefficients[offset + loc] = negative != 0 ? -value : value;
+        }
+        if (k == 0)
+        {
+            int sign = value == 0 ? 0 : negative != 0 ? -1 : 1;
+            if (plane == 0) metaB[slot].x = sign;
+            else if (plane == 1) metaB[slot].y = sign;
+            else metaB[slot].z = sign;
+        }
     }
-    SetMeta(block, 2 + plane, min(sum, 63));
-    WritePacketByte(header + 1, Level(block, plane));
 }
 
 int SpatialBlock(int index)
@@ -445,14 +367,12 @@ void DecodeChunk(int last)
     qctx = _Qctx;
     subsampleChroma = _Subsampled != 0;
     disableCdfUpdate = _DisableCdf != 0;
-    metaCount = 0;
-    [unroll] for (int m = 0; m < 16; m++)
+    lumaMode = chromaMode = 0;
+    if (wantedBlock >= 0)
     {
-        metaKeys[m] = 0;
-        metaA[m] = 0;
-        metaB[m] = 0;
+        [loop] for (int k = 0; k < (subsampleChroma ? 96 : 192); k++) coefficients[k] = 0;
     }
-    [unroll] for (int c = 0; c < 256; c++)
+    [loop] for (int c = 0; c < 256; c++)
     {
         keys[c] = 0;
         counts[c] = 0;
@@ -472,13 +392,17 @@ void DecodeChunk(int last)
         if (leaf % 16 == 0) Partition(bx, by, 32);
         if (leaf % 4 == 0) Partition(bx, by, 16);
         Partition8();
-        int skipContext = (by > 0 && Skipped(block - cols) ? 1 : 0) + (bx > 0 && Skipped(block - 1) ? 1 : 0);
-        bool omitted = ReadAdaptive(3900 + skipContext, 1) != 0;
-        SetMeta(block, 1, omitted ? 1 : 0);
-        PredictionModes(bx, by);
+        int slot = LocalSlot(bx, by);
+        int4 above = Neighbour(bx, by, true, 0), left = Neighbour(bx, by, false, 0);
+        bool omitted = ReadAdaptive(3900 + above.y + left.y, 1) != 0;
+        metaA[slot] = int4(0, omitted ? 1 : 0, 0, 0);
+        metaB[slot] = 0;
+        PredictionModes(block, slot, above.x, left.x);
         if (!omitted)
         {
-            [loop] for (int plane = 0; plane < 3 && valid; plane++) Plane(bx, by, plane);
+            int4 aboveB = Neighbour(bx, by, true, 1), leftB = Neighbour(bx, by, false, 1);
+            [loop] for (int plane = 0; plane < 3 && valid; plane++)
+                Plane(block, slot, plane, above, left, aboveB, leftB);
         }
     }
 }
@@ -487,11 +411,14 @@ struct StatePoint
     float4 pos : SV_Position;
     float4 value : TEXCOORD0;
 };
-struct PacketPoint
+// Restrict initialization and ping-pong copies to the live state, leaving
+// previous chunks' packet rows intact in both render targets.
+v2f_img StateVertex(appdata_img v)
 {
-    float4 pos : SV_Position;
-    nointerpolation uint value : TEXCOORD0;
-};
+    v2f_img o = vert_img(v);
+    o.pos.y = o.pos.w - (o.pos.w - o.pos.y) * ((float)_StateRows / _OutputHeight);
+    return o;
+}
 float4 Position(int index)
 {
     return float4(((index % 1024) + .5) * 2 / 1024. - 1, 1 - ((index / 1024) + .5) * 2 / _OutputHeight, 0, 1);
@@ -512,17 +439,21 @@ float4 InitializeState(v2f_img i) : SV_Target
     }
     return 0;
 }
-[maxvertexcount(128)][instance(16)] void WriteState(triangle v2f_img points[3],
-                                                    uint primitive : SV_PrimitiveID,
-                                                    uint instance : SV_GSInstanceID,
-                                                    inout PointStream<StatePoint> outputStream)
+// 8 instances cover the 256 model slots, one writes the cursor and neighbours,
+// and 16 write packets. At most 128 * (position + data) = 1024 scalars per instance.
+[maxvertexcount(128)][instance(25)]
+void Decode(triangle v2f_img points[3], uint primitive : SV_PrimitiveID,
+            uint instance : SV_GSInstanceID, inout PointStream<StatePoint> outputStream)
 {
-    if (primitive != 0 || instance > 8) return;
-    // State replay emits no coefficient packet: a negative block index cannot match a decoded block.
-    wantedWord = -PacketWords();
-    DecodeChunk(_ChunkStart + 15);
-    int count = 128;
-    if (instance == 8) count = 2 + metaCount * 2;
+    if (primitive != 0) return;
+    cols = _Cols;
+    rows = _Rows;
+    int last = _ChunkStart + (instance < 9 ? 15 : (int)instance - 9);
+    wantedBlock = instance < 9 ? -1 : SpatialBlock(last);
+    if (instance >= 9 && wantedBlock < 0) return;
+    DecodeChunk(last);
+    int stride = subsampleChroma ? 26 : 50;
+    int count = instance < 8 ? 128 : instance == 8 ? 34 : stride;
     [loop] for (int j = 0; j < count; j++)
     {
         int target = -1;
@@ -538,65 +469,55 @@ float4 InitializeState(v2f_img i) : SV_Target
                 value = (float4)model;
             }
         }
-        else if (j == 0)
+        else if (instance == 8)
         {
-            target = 16384;
-            value = float4(difference & 65535, difference >> 16, range, rangeCount);
+            if (j == 0)
+            {
+                target = 16384;
+                value = float4(difference & 65535, difference >> 16, range, rangeCount);
+            }
+            else if (j == 1)
+            {
+                target = 16385;
+                value = float4(at, valid ? 1 : 0, 0, 0);
+            }
+            else if (valid)
+            {
+                int block = SpatialBlock(_ChunkStart + (j - 2) / 2);
+                if (block >= 0)
+                {
+                    int slot = LocalSlot(block % cols, block / cols);
+                    target = MetaAddress(block) + (j & 1);
+                    value = (float4)((j & 1) == 0 ? metaA[slot] : metaB[slot]);
+                }
+            }
         }
-        else if (j == 1)
+        else if (valid)
         {
-            target = 16385;
-            value = float4(at, valid ? 1 : 0, 0, 0);
-        }
-        else
-        {
-            int m = (j - 2) / 2, part = (j - 2) % 2;
-            target = 16386 + metaKeys[m] * 2 + part;
-            if (part == 0)
-                value = metaA[m];
+            // Consecutive Morton chunks alternate on bit 2 of block X.
+            int x = wantedBlock % cols, y = wantedBlock / cols;
+            int packet = (y * ((cols + 7) / 8) + x / 8) * 4 + (x & 3);
+            target = _StateRows * 1024 + packet * stride + j;
+            if (j == 0) value = (float4)lumaMode;
+            else if (j == 1) value = (float4)chromaMode;
             else
-                value = metaB[m];
+            {
+                int k = (j - 2) * 4;
+                value = float4(coefficients[k], coefficients[k+1], coefficients[k+2], coefficients[k+3]);
+            }
         }
         if (target >= 0)
         {
-            StatePoint item = (StatePoint)0;
+            StatePoint item;
             item.pos = Position(target);
             item.value = value;
             outputStream.Append(item);
         }
     }
-}[maxvertexcount(195)][instance(16)] void WritePackets(triangle v2f_img points[3],
-                                                       uint primitive : SV_PrimitiveID,
-                                                       uint instance : SV_GSInstanceID,
-                                                       inout PointStream<PacketPoint> outputStream)
-{
-    if (primitive != 0) return;
-    cols = _Cols;
-    rows = _Rows;
-    subsampleChroma = _Subsampled != 0;
-    int total = ((cols + 7) / 8) * ((rows + 7) / 8) * 64, index = _ChunkStart + (int)instance;
-    if (index >= total) return;
-    int block = SpatialBlock(index);
-    if (block < 0) return;
-    wantedWord = block * PacketWords();
-    [loop] for (int k = 0; k < 195; k++) packet[k] = 0;
-    DecodeChunk(index);
-    [loop] for (int w = 0; w < PacketWords(); w++)
-    {
-        PacketPoint item = (PacketPoint)0;
-        item.pos = Position(wantedWord + w);
-        item.value = valid ? packet[w] : 0xffff00ffu;
-        outputStream.Append(item);
-    }
 }
 float4 StoreState(StatePoint item) : SV_Target
 {
     return item.value;
-}
-float4 StorePacket(PacketPoint item) : SV_Target
-{
-    uint v = item.value;
-    return float4(v & 255, (v >> 8) & 255, (v >> 16) & 255, v >> 24) / 255.;
 }
 float4 ReadStatus(v2f_img i) : SV_Target
 {
@@ -609,34 +530,24 @@ float4 CopyState(v2f_img i) : SV_Target
 ENDCG
 Pass{CGPROGRAM
 #pragma target 5.0
-#pragma skip_optimizations d3d11
-#pragma vertex vert_img
+#pragma vertex StateVertex
 #pragma fragment InitializeState
 ENDCG}
 Pass{CGPROGRAM
 #pragma target 5.0
+// FXC cannot optimize the dynamically indexed model cache feeding GS positions (X4580).
 #pragma skip_optimizations d3d11
 #pragma vertex vert_img
-#pragma geometry WriteState
+#pragma geometry Decode
 #pragma fragment StoreState
 ENDCG}
 Pass{CGPROGRAM
 #pragma target 5.0
-#pragma skip_optimizations d3d11
-#pragma vertex vert_img
-#pragma geometry WritePackets
-#pragma fragment StorePacket
-ENDCG}
-
-Pass{CGPROGRAM
-#pragma target 5.0
-#pragma skip_optimizations d3d11
-#pragma vertex vert_img
+#pragma vertex StateVertex
 #pragma fragment CopyState
 ENDCG}
 Pass{CGPROGRAM
 #pragma target 5.0
-#pragma skip_optimizations d3d11
 #pragma vertex vert_img
 #pragma fragment ReadStatus
 ENDCG}

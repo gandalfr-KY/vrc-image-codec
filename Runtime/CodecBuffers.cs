@@ -5,7 +5,7 @@ namespace VrcImageCodec
 // Allocation policy shared by codecs; callers retain ownership and release their own buffers.
 public static class CodecBuffers
 {
-    // Byte streams are packed into RGBA pixels; only the final row may have padding.
+    // Byte streams use four bytes per RGBA pixel. The length excludes any spare rows.
     public const int ByteTextureColumns = 1024;
     public const int LengthPrefixBytes = 4;
 
@@ -15,6 +15,13 @@ public static class CodecBuffers
         var texture = Surface(null, layout.width, layout.height, layout.format, layout.sRGB);
         texture.filterMode = layout.filterMode;
         return texture;
+    }
+
+    // Count-bounded shaders ignore spare rows. Avoid reallocating on small size changes,
+    // but do not keep a large photograph's buffers for a much smaller workload.
+    public static int ReusableRows(int previous, int required)
+    {
+        return previous >= required && previous <= required * 2 ? previous : required;
     }
 
     public static RenderTexture EncodedOutput(RenderTexture previous, int encodedBytes,

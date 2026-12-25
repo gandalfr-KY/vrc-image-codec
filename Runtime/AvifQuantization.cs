@@ -3,6 +3,11 @@ namespace VrcImageCodec
 {
 public static class AvifQuantization
 {
+    public static int Context(int index)
+    {
+        return index <= 20 ? 0 : index <= 60 ? 1 : index <= 120 ? 2 : 3;
+    }
+
     public static int[] CreateDcQuant()
     {
         return new int[] {
