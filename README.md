@@ -21,7 +21,7 @@ RenderTexture → ImageEncoder → byte[] → ImageDecoder → RenderTexture
 - **出力形式：** AVIF / JPEG、8-bit SDR、4:2:0 または 4:4:4 の静止画。
 - **解像度：** 出力は各辺 16〜1920 ピクセル、合計 2,073,600 ピクセル以下です。AVIF は 321×181 のような奇数サイズにも対応します。JPEG は各辺が 8 の倍数である必要があります。
 - **AVIF の復号：** 本ライブラリの出力は GPU で高速に復号します。外部の 8-bit SDR 静止画は、モノクロ、4:2:0、4:2:2、4:4:4、分割タイル、グリッド、回転・反転・切り抜きに対応する範囲で復号できます。外部画像は Udon での処理が多く、数秒以上かかることがあります。既存のデコーダーは更新時に Editor で再設定し、復号テーブルを追加してください。
-- **制限：** アニメーション、HDR、アルファ合成、IntraBC、超解像、フィルムグレインには対応していません。JPEG の復号は引き続き本ライブラリの出力専用です。[対応範囲の詳細](Documentation/Implementation.md#avif-coverage)を参照してください。
+- **制限：** アニメーション、HDR、アルファ合成、IntraBC、超解像、フィルムグレインには対応していません。JPEG の復号は引き続き本ライブラリの出力専用です。[対応範囲の詳細](Documentation/Implementation.md#avif-coverage)と[外部画像の検証結果](Tests~/AVIF-interoperability.md)を参照してください。
 
 生成したファイルは、その形式に対応した一般的な画像ビューアーでも開けます。
 
@@ -207,7 +207,7 @@ Implement capturing, display, networking, storage, encryption, and URL generatio
 - **Encoding** supports 8-bit SDR AVIF and JPEG still images in 4:2:0 or 4:4:4.
 - **Output dimensions** are 16–1920 pixels per side and at most 2,073,600 pixels total. AVIF accepts odd sizes such as 321×181. JPEG requires multiples of eight.
 - **AVIF decoding** uses the GPU fast path for this encoder's output. The external path supports a subset of 8-bit SDR key frames, including monochrome, 4:2:0, 4:2:2, 4:4:4, AV1 tiles, image grids, rotation, mirroring and cropping. Udon reconstructs these images over many frames. Even small external images can take seconds. Reconfigure existing decoders in the Editor once to install the extra tables.
-- **Limits** include animation, HDR, alpha compositing, IntraBC, super-resolution and film grain. JPEG decoding remains limited to this library's output. See the [AVIF feature matrix](Documentation/Implementation.md#avif-coverage) for the exact scope and pixel tolerances.
+- **Limits** include animation, HDR, alpha compositing, IntraBC, super-resolution and film grain. JPEG decoding remains limited to this library's output. See the [AVIF feature matrix](Documentation/Implementation.md#avif-coverage) and [external test results](Tests~/AVIF-interoperability.md) for the exact scope, pixel tolerances and timings.
 
 Encoded files can also be opened in standard viewers that support their format.
 

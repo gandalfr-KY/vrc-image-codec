@@ -55,7 +55,7 @@ The replaced suites' native CPU oracle, frozen-CDF/experimental variants, fixed 
 
 ## External AVIF and encoder validation
 
-Use a disposable project as above, with the current version of the codec installed. The external suite needs NumPy and an FFmpeg build with `libaom-av1`. Install Pillow with libavif and PyAV with dav1d for the additional library checks. PyAV builds with `libsvtav1` also enable the SVT test.
+See the [measured AVIF results](AVIF-interoperability.md) for per-case error and timing data. Use a disposable project as above, with the current version of the codec installed. The external suite needs NumPy and an FFmpeg build with `libaom-av1`. Install Pillow with libavif and PyAV with dav1d for the additional library checks. PyAV builds with `libsvtav1` also enable the SVT test.
 
 ```sh
 python Tools~/avif_external.py run "<unity-project>" --unity "<Unity-executable>" --odd
