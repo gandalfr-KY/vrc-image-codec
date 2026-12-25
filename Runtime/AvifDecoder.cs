@@ -765,6 +765,7 @@ public class AvifDecoder : UdonSharpBehaviour
     private int[] restoreType = new int[3], unitSize = new int[3];
     private int[] tileX = new int[65], tileY = new int[65], tileStart = new int[64], tileEnd = new int[64],
         strengths = new int[16], filterLevels = new int[4];
+    private bool chooseIntegerMv;
     private void Sequence()
     {
         seqProfile = Bits(3);
@@ -773,6 +774,7 @@ public class AvifDecoder : UdonSharpBehaviour
         if (seqProfile > 2 || (reduced && still == 0)) Fail("Invalid AV1 still sequence.");
         orderBits = idBits = 0;
         screenTools = 2;
+        chooseIntegerMv = true;
         if (reduced) level = Bits(5);
         else
         {
@@ -814,7 +816,8 @@ public class AvifDecoder : UdonSharpBehaviour
             bool orderHint = Bits(1) != 0;
             if (orderHint) Bits(2);
             if (Bits(1) == 0) screenTools = Bits(1);
-            if (screenTools != 0 && Bits(1) == 0) Bits(1);
+            chooseIntegerMv = screenTools != 0 && Bits(1) != 0;
+            if (screenTools != 0 && !chooseIntegerMv) Bits(1);
             if (orderHint) orderBits = Bits(3) + 1;
         }
         superres = Bits(1) != 0;
@@ -930,6 +933,7 @@ public class AvifDecoder : UdonSharpBehaviour
         if (!reduced && Bits(4) != 1) Fail("Expected one visible AV1 key frame.");
         disableCdfUpdate = Bits(1) != 0;
         screen = screenTools == 2 ? Bits(1) != 0 : screenTools == 1;
+        if (screen && chooseIntegerMv) Bits(1);
         Bits(idBits);
         bool sizeOverride = !reduced && Bits(1) != 0;
         Bits(orderBits);
@@ -951,10 +955,11 @@ public class AvifDecoder : UdonSharpBehaviour
         vDc = separate ? Delta() : uDc;
         vAc = separate ? Delta() : uAc;
         if (Bits(1) != 0) Fail("AV1 quantizer matrices are unsupported.");
-        if (Bits(1) != 0) Fail("AV1 segmentation is unsupported.");
+        Segments();
         deltaQScale = quantizerIndex != 0 && Bits(1) != 0 ? 1 << Bits(2) : 0;
-        if (deltaQScale != 0 && Bits(1) != 0) Fail("AV1 per-block loop-filter deltas are unsupported.");
-        lossless = (quantizerIndex | yDc | uDc | uAc | vDc | vAc) == 0;
+        deltaLfScale = deltaQScale != 0 && Bits(1) != 0 ? 1 << Bits(2) : 0;
+        multiLf = deltaLfScale != 0 && Bits(1) != 0;
+        intraDelta = 0;
         for (int i = 0; i < 4; i++) filterLevels[i] = 0;
         loopSharpness = cdefBits = strengths[0] = strengths[1] = 0;
         restoreType[0] = restoreType[1] = restoreType[2] = 0;
@@ -970,7 +975,7 @@ public class AvifDecoder : UdonSharpBehaviour
             loopSharpness = Bits(3);
             if (Bits(1) != 0)
             {
-                int intraDelta = 1;
+                intraDelta = 1;
                 if (Bits(1) != 0)
                 {
                     for (int i = 0; i < 10; i++)
@@ -980,12 +985,6 @@ public class AvifDecoder : UdonSharpBehaviour
                         if (i == 0) intraDelta = delta < 64 ? delta : delta - 128;
                     }
                 }
-                if (filterLevels[0] != 0 || filterLevels[1] != 0)
-                    for (int i = 0; i < 4; i++)
-                    {
-                        int value = filterLevels[i];
-                        if (value != 0) filterLevels[i] = Mathf.Clamp(value + (intraDelta << (value >> 5)),0,63);
-                    }
             }
             if (cdef)
             {
@@ -1016,7 +1015,7 @@ public class AvifDecoder : UdonSharpBehaviour
         if (filmGrain && Bits(1) != 0) Fail("AV1 film grain is unsupported.");
         // Recognize the encoder's header, not just the set of enabled AV1 tools.
         // The accelerated grammar additionally assumes a fixed partition tree.
-        fixedProfile = reduced && widthBits == 16 && heightBits == 16 && yDc == 0 && uDc == -16 &&
+        fixedProfile = !segmented && reduced && widthBits == 16 && heightBits == 16 && yDc == 0 && uDc == -16 &&
                        uAc == -16 && deltaQScale == 0 && !restoration && !use128 && !mono &&
                        subX == subY && !screen && !edgeFilter && !filterIntra &&
                        !lossless && quantizerIndex != 0 && !txSelect && reducedTx && tileCount == 1 &&
@@ -1270,13 +1269,230 @@ public class AvifDecoder : UdonSharpBehaviour
         if (sign == 0) return 0;
         return (Symbol(908 + ((sign - 1) * 3 + other) * 16,16) + 1) * (sign == 1 ? -1 : 1);
     }
+    // A key frame supplies the complete feature table. Only the intra skip,
+    // quantizer and four loop-filter features affect reconstruction.
+    private bool segmented, preSkip, multiLf;
+    private int lastSegment, segment, deltaLfScale, intraDelta, blockQ;
+    private int[] segmentQ = new int[8], segmentLf = new int[32], currentLf = new int[4];
+    private bool[] segmentSkip = new bool[8], segmentLossless = new bool[8];
+    private int[] spatialCdf = {
+        5622,7893,16093,18233,27809,28373,32533,0,
+        14274,18230,22557,24935,29980,30851,32344,0,
+        27527,28487,28723,28890,32397,32647,32679,0
+    };
+    private void Segments()
+    {
+        segmented = Bits(1) != 0;
+        preSkip = false;
+        lastSegment = 0;
+        lossless = true;
+        for (int id = 0; id < (segmented ? 8 : 1); id++)
+        {
+            segmentQ[id] = 0;
+            segmentSkip[id] = false;
+            if (segmented)
+            {
+                for (int f = 0; f < 8; f++)
+                {
+                    if (f > 0 && f < 5) segmentLf[id * 4 + f - 1] = 0;
+                    if (Bits(1) == 0) continue;
+                    lastSegment = id;
+                    if (f >= 5) preSkip = true;
+                    if (f < 5)
+                    {
+                        int half = f == 0 ? 256 : 64;
+                        int value = Bits(f == 0 ? 9 : 7);
+                        if (value >= half) value = Mathf.Max(1 - half, value - 2 * half);
+                        if (f == 0) segmentQ[id] = value;
+                        else segmentLf[id * 4 + f - 1] = value;
+                    }
+                    else if (f == 5) Bits(3);
+                    else if (f == 6) segmentSkip[id] = true;
+                }
+            }
+            segmentLossless[id] = quantizerIndex + segmentQ[id] <= 0 && (yDc | uDc | uAc | vDc | vAc) == 0;
+            if (!segmentLossless[id]) lossless = false;
+        }
+    }
+    private int ReadSegment(bool skip)
+    {
+        int cell = (by >> 2) * stride + (bx & ~3);
+        int up = by > ty0 ? boundaries[cell - stride] >> 5 : -1;
+        int side = bx > tx0 ? boundaries[cell - 4] >> 5 : -1;
+        int corner = up >= 0 && side >= 0 ? boundaries[cell - stride - 4] >> 5 : -1;
+        int pred = side < 0 ? Mathf.Max(up,0) : up >= 0 && corner == up ? up : side;
+        if (skip) return pred;
+        int ctx = corner < 0 ? 0 : corner == up && corner == side ? 2 :
+                  corner == up || corner == side || up == side ? 1 : 0;
+        int diff = Symbol(14533 + ctx * 8,8);
+        if (diff > lastSegment) { Fail("Invalid AV1 segment ID."); return 0; }
+        if (diff <= 2 * Mathf.Min(pred,lastSegment - pred))
+            return pred + ((diff & 1) == 0 ? -(diff >> 1) : (diff + 1) >> 1);
+        return 2 * pred <= lastSegment ? diff : lastSegment - diff;
+    }
+    private int ReadBlockDelta(int model)
+    {
+        int diff = Symbol(model,4);
+        if (diff == 3)
+        {
+            int bits = Literal(3) + 1;
+            diff = (1 << bits) + 1 + Literal(bits);
+        }
+        return diff != 0 && Binary(16384) != 0 ? -diff : diff;
+    }
+    private int BlockLevel(int index)
+    {
+        int level = filterLevels[index];
+        if ((index >= 2 && level == 0) || (filterLevels[0] | filterLevels[1]) == 0) return 0;
+        if (deltaLfScale != 0) level = Mathf.Clamp(level + currentLf[multiLf ? index : 0],0,63);
+        if (segmented) level = Mathf.Clamp(level + segmentLf[segment * 4 + index],0,63);
+        return Mathf.Clamp(level + (intraDelta << (level >> 5)),0,63);
+    }
+    // Two palettes per block (Y and joint UV). Cache only the top and left
+    // edges of the traversal. Each entry holds a count followed by up to 8 colors.
+    private int[] paletteEdges, paletteColors, paletteMap;
+    private int paletteY, paletteUV, mapPlane, mapDiagonal;
+    private int ReadColors(int p, int sizeContext)
+    {
+        int count = 2 + Symbol(14557 + 49*p + sizeContext*7,7);
+        int top = ((bx >> 2) + p*1024)*9, side = ((by >> 2) + 512 + p*1024)*9;
+        int n = (by & 63) == 0 ? 0 : paletteEdges[top], m = bx == tx0 ? 0 : paletteEdges[side];
+        int used = 0, start = p*8, a = 0, b = 0, last = -1;
+        while ((a < n || b < m) && used < count)
+        {
+            int u = a < n ? paletteEdges[top+1+a] : 256;
+            int v = b < m ? paletteEdges[side+1+b] : 256;
+            int color = Mathf.Min(u,v);
+            if (color == u) a++;
+            if (color == v) b++;
+            if (color != last && Binary(16384) != 0) paletteColors[start + used++] = color;
+            last = color;
+        }
+        if (used < count)
+        {
+            int value = Literal(8);
+            int bits = used+1 < count ? 5+Literal(2) : 0;
+            for (int i = used; i < count; i++)
+            {
+                if (i > used)
+                {
+                    value = Mathf.Min(255,value + Literal(bits) + 1 - p);
+                    bits = Mathf.Min(bits,LogTiles(255 + p - value));
+                }
+                int j = start+i;
+                while (j > start && paletteColors[j-1] > value)
+                {
+                    paletteColors[j] = paletteColors[j-1];
+                    j--;
+                }
+                paletteColors[j] = value;
+            }
+        }
+        if (p != 0)
+        {
+            bool delta = Binary(16384) != 0;
+            int bits = delta ? 4 + Literal(2) : 8;
+            paletteColors[16] = Literal(8);
+            for (int i = 1; i < count; i++)
+            {
+                int d = Literal(bits);
+                if (delta && d != 0 && Binary(16384) != 0) d = -d;
+                paletteColors[16+i] = delta ? (paletteColors[15+i]+d)&255 : d;
+            }
+        }
+        return count;
+    }
+    private void PaletteModes(int sizeContext, bool allowed)
+    {
+        int top = (bx >> 2)*9, side = ((by >> 2)+512)*9;
+        int ctx = (by > ty0 && paletteEdges[top] != 0 ? 1 : 0) +
+                  (bx > tx0 && paletteEdges[side] != 0 ? 1 : 0);
+        if (allowed && lumaMode == 0 && Symbol(1092 + sizeContext*6 + ctx*2,2) != 0)
+            paletteY = ReadColors(0,sizeContext);
+        if (allowed && hasChroma && uvModeId == 0 && Symbol(paletteY > 0 ? 1136 : 1134,2) != 0)
+            paletteUV = ReadColors(1,sizeContext);
+        for (int p = 0; p < 2; p++)
+        {
+            int n = p == 0 ? paletteY : paletteUV;
+            for (int i = 0; i < (bw+bh)/4; i++)
+            {
+                int offset = (i < bw/4 ? top + i*9 : side + (i-bw/4)*9) + p*9216;
+                paletteEdges[offset] = n;
+                for (int j = 0; j < n; j++) paletteEdges[offset+1+j] = paletteColors[p*8+j];
+            }
+        }
+        mapPlane = paletteY > 0 ? 0 : paletteUV > 0 ? 1 : 2;
+        mapDiagonal = 0;
+    }
+    // The only nonzero weights are 2 for left/up and 1 for the corner.
+    // Rank those three directly. Ties use increasing palette index.
+    private int ColorIndex(int at, int x, int y, int count, int model)
+    {
+        int first = x > 0 ? paletteMap[at-1] : paletteMap[at-64];
+        int second = 8, third = 8, ctx = 0;
+        if (x > 0 && y > 0)
+        {
+            int up = paletteMap[at-64], corner = paletteMap[at-65];
+            if (first == up)
+            {
+                ctx = first == corner ? 4 : 3;
+                if (ctx == 3) second = corner;
+            }
+            else
+            {
+                second = up;
+                ctx = first == corner || up == corner ? 2 : 1;
+                if (ctx == 1) third = corner;
+                if (up == corner || (ctx == 1 && up < first)) { second = first; first = up; }
+            }
+        }
+        int rank = Symbol(model + ctx*count,count);
+        if (rank == 0) return first;
+        if (rank == 1 && second != 8) return second;
+        if (rank == 2 && third != 8) return third;
+        rank -= 1 + (second != 8 ? 1 : 0) + (third != 8 ? 1 : 0);
+        for (int i = 0; i < count; i++)
+            if (i != first && i != second && i != third && rank-- == 0) return i;
+        return 0;
+    }
+    private void PaletteStep()
+    {
+        int n = mapPlane == 0 ? paletteY : paletteUV;
+        int dx = mapPlane == 0 ? 0 : sx, dy = mapPlane == 0 ? 0 : sy;
+        int w = Mathf.Max(4,Mathf.Min(bw,tx1-bx) >> dx), h = Mathf.Max(4,Mathf.Min(bh,ty1-by) >> dy);
+        int model = 14655 + 175*mapPlane + 5*((n-1)*n/2-1);
+        int start = mapPlane * 4096;
+        if (mapDiagonal == 0)
+        {
+            int bits = LogTiles(n+1), split = (1 << bits)-n, v = Literal(bits-1);
+            paletteMap[start] = v < split ? v : 2*v - split + Binary(16384);
+        }
+        else
+        {
+            for (int x = Mathf.Min(w-1,mapDiagonal); x >= Mathf.Max(0,mapDiagonal-h+1); x--)
+            {
+                int y = mapDiagonal-x, at = start + 64*y + x;
+                paletteMap[at] = ColorIndex(at,x,y,n,model);
+            }
+        }
+        if (++mapDiagonal == w+h-1)
+        {
+            mapDiagonal = 0;
+            mapPlane = mapPlane == 0 && paletteUV != 0 ? 1 : 2;
+            if (mapPlane == 2) BeginTransforms();
+        }
+    }
     private void BlockModes()
     {
         int a = by > ty0 ? above[bx / 4] : 0, b = bx > tx0 ? left[by / 4] : 0;
         int lw = LogSize(bw), lh = LogSize(bh), small = Mathf.Min(lw,lh), big = Mathf.Max(lw,lh);
         int bs = big == small ? big * 3 : big - small == 2 ? 16 + small * 2 + (lw > lh ? 1 : 0)
                                                           : big * 3 - (lw > lh ? 1 : 2);
-        skipped = Symbol(1004 + (((a >> 8) & 1) + ((b >> 8) & 1)) * 2, 2) != 0;
+        segment = preSkip ? ReadSegment(false) : 0;
+        skipped = (preSkip && segmentSkip[segment]) ||
+                  Symbol(1004 + (((a >> 8) & 1) + ((b >> 8) & 1)) * 2, 2) != 0;
+        if (segmented && !preSkip) segment = ReadSegment(skipped);
+        lossless = segmentLossless[segment];
         int index = ((by - sbY) / 64) * 2 + (bx - sbX) / 64;
         if (!skipped && cdefBits != 0 && (cdefMask & (1 << index)) == 0)
         {
@@ -1290,15 +1506,12 @@ public class AvifDecoder : UdonSharpBehaviour
         }
         if (deltaQScale != 0 && bx == sbX && by == sbY && !(skipped && bw == sbSize && bh == sbSize))
         {
-            int diff = Symbol(14513,4);
-            if (diff == 3)
-            {
-                int bits = Literal(3) + 1;
-                diff = (1 << bits) + 1 + Literal(bits);
-            }
-            if (diff != 0 && Binary(16384) != 0) diff = -diff;
-            currentQ = Mathf.Clamp(currentQ + deltaQScale * diff,1,255);
+            currentQ = Mathf.Clamp(currentQ + deltaQScale * ReadBlockDelta(14513),1,255);
+            if (deltaLfScale != 0)
+                for (int i = 0; i < (multiLf ? (mono ? 2 : 4) : 1); i++)
+                    currentLf[i] = Mathf.Clamp(currentLf[i] + deltaLfScale * ReadBlockDelta(14517 + i * 4),-63,63);
         }
+        blockQ = Mathf.Clamp(currentQ + segmentQ[segment],0,255);
         int context = modeContext[(a >> 9) & 15] * 5 + modeContext[(b >> 9) & 15];
         lumaMode = Symbol(168 + context * 13,13);
         lumaAngle = Angle(lumaMode);
@@ -1316,19 +1529,23 @@ public class AvifDecoder : UdonSharpBehaviour
             }
             uvAngle = Angle(uvModeId);
         }
-        if (screen && small >= 1 && big <= 4)
-        {
-            if ((lumaMode == 0 && Symbol(1092 + (lw + lh - 2) * 6,2) != 0) ||
-                (hasChroma && uvModeId == 0 && Symbol(1134,2) != 0))
-                Fail("AV1 palette coding is unsupported.");
-        }
+        paletteY = paletteUV = 0;
+        if (screen) PaletteModes(lw + lh - 2,bs >= 3 && big <= 4);
         filterMode = -1;
-        if (filterIntra && lumaMode == 0 && big <= 3 && Symbol(1043 + bs * 2,2) != 0)
+        if (filterIntra && paletteY == 0 && lumaMode == 0 && big <= 3 && Symbol(1043 + bs * 2,2) != 0)
             filterMode = Symbol(1087,5);
+        inBlock = true;
+        if (screen && mapPlane < 2) return;
+        BeginTransforms();
+    }
+    private void BeginTransforms()
+    {
+        int big = LogSize(Mathf.Max(bw,bh));
         lumaW = lossless ? 4 : Mathf.Min(bw,64);
         lumaH = lossless ? 4 : Mathf.Min(bh,64);
-        if (txSelect && big != 0)
+        if (txSelect && !lossless && big != 0)
         {
+            int a = by > ty0 ? above[bx / 4] : 0, b = bx > tx0 ? left[by / 4] : 0;
             int txCtx = ((a >> 13) >= lumaW ? 1 : 0) + ((b >> 13) >= lumaH ? 1 : 0);
             int depth = big == 1 ? Symbol(1010 + txCtx * 2,2) :
                                    Symbol(1016 + (Mathf.Min(4,big) - 2) * 9 + txCtx * 3,3);
@@ -1345,7 +1562,6 @@ public class AvifDecoder : UdonSharpBehaviour
         unitX = bx;
         unitY = by;
         plane = 0;
-        inBlock = true;
         PlaneStart();
     }
     private void PlaneStart()
@@ -1410,7 +1626,7 @@ public class AvifDecoder : UdonSharpBehaviour
     private int ReadCoefficients(int pt, int tx, int net)
     {
         int w = Mathf.Min(tw,32), h = Mathf.Min(th,32);
-        if (Mathf.Max(tw,th) <= 16 && quantizerIndex != 0)
+        if (Mathf.Max(tw,th) <= 16 && quantizerIndex + segmentQ[segment] > 0)
         {
             if (pt == 0)
             {
@@ -1479,8 +1695,8 @@ public class AvifDecoder : UdonSharpBehaviour
             levels[loc] = value;
         }
         int sum = 0, dc = 0, shift = tw * th > 1024 ? 2 : tw * th > 256 ? 1 : 0;
-        int dcQ = dcQuant[Mathf.Clamp(currentQ + (plane == 0 ? yDc : plane == 1 ? uDc : vDc),0,255)];
-        int acQ = acQuant[Mathf.Clamp(currentQ + (plane == 0 ? 0 : plane == 1 ? uAc : vAc),0,255)];
+        int dcQ = dcQuant[Mathf.Clamp(blockQ + (plane == 0 ? yDc : plane == 1 ? uDc : vDc),0,255)];
+        int acQ = acQuant[Mathf.Clamp(blockQ + (plane == 0 ? 0 : plane == 1 ? uAc : vAc),0,255)];
         for (int k = 0; k < end && busy; k++)
         {
             int loc = oneD == 0 ? scan[k] : txType == 10 ? k / w * 36 + k % w : k % h * 36 + k / h;
@@ -1599,10 +1815,16 @@ public class AvifDecoder : UdonSharpBehaviour
     private void StartIntraTile()
     {
         Array.Copy(intraModels,cdf,14513);
-        cdf[14513] = 28160;
-        cdf[14514] = 32120;
-        cdf[14515] = 32677;
-        cdf[14516] = 0;
+        for (int i = 14513; i < 14533; i += 4)
+        {
+            cdf[i] = 28160;
+            cdf[i+1] = 32120;
+            cdf[i+2] = 32677;
+            cdf[i+3] = 0;
+        }
+        if (screen) Array.Copy(intraModels,18581,cdf,14557,448);
+        if (segmented) Array.Copy(spatialCdf,0,cdf,14533,24);
+        for (int i = 0; i < 4; i++) currentLf[i] = 0;
         currentQ = quantizerIndex;
         Array.Copy(zeroes,topCoeff,1536);
         Array.Copy(zeroes,sideCoeff,1536);
@@ -1630,14 +1852,14 @@ public class AvifDecoder : UdonSharpBehaviour
     }
     private void BeginIntra()
     {
-        if (intraModels == null || intraModels.Length < 18581)
+        if (intraModels == null || intraModels.Length < 19029)
         {
             Fail("Configure the AVIF decoder in the Editor to install the general intra tables.");
             return;
         }
         if (cdf == null)
         {
-            cdf = new int[14517];
+            cdf = new int[15005];
             above = new int[512];
             left = new int[512];
             topCoeff = new int[1536];
@@ -1646,6 +1868,12 @@ public class AvifDecoder : UdonSharpBehaviour
             levels = new int[1296];
             residual = new int[4096];
             refTaps = new int[24];
+        }
+        if (screen && paletteEdges == null)
+        {
+            paletteEdges = new int[18432];
+            paletteColors = new int[24];
+            paletteMap = new int[8192];
         }
         sx = subX ? 1 : 0;
         sy = subY ? 1 : 0;
@@ -1664,6 +1892,7 @@ public class AvifDecoder : UdonSharpBehaviour
     {
         if (inBlock)
         {
+            if (screen && mapPlane < 2) { PaletteStep(); return; }
             Coefficients();
             if (!busy) return;
             Rebuild();
@@ -1976,8 +2205,8 @@ public class AvifDecoder : UdonSharpBehaviour
         if (angle != 0 && angle != 90 && angle != 180)
         {
             int startX = (bx >> dx) & ~3, startY = (by >> dy) & ~3;
-            smoothEdge = (startY > planeTop && boundaries[Cell(startX,startY-1)+1] != 0) ||
-                         (startX > planeLeft && boundaries[Cell(startX-1,startY)+1] != 0);
+            smoothEdge = (startY > planeTop && (boundaries[Cell(startX,startY-1)+1] & 1) != 0) ||
+                         (startX > planeLeft && (boundaries[Cell(startX-1,startY)+1] & 1) != 0);
             if (angle < 180)
             {
                 topScale = PrepareEdge(north,topLength,Mathf.Abs(angle-90),up);
@@ -1991,6 +2220,8 @@ public class AvifDecoder : UdonSharpBehaviour
         }
         bool useFilter = plane == 0 && filterMode >= 0;
         if (useFilter) FilterPredict(filterMode);
+        bool usePalette = (plane == 0 ? paletteY : paletteUV) != 0;
+        int mapOrigin = (plane == 0 ? 0 : 4096) + 64*(py-planeY) + px-planeX;
         int average = modeId == 13 ? ChromaAverage() : 0, alpha = plane == 1 ? alphaU : alphaV;
         bool constant = nonZero == 1 && txType == 0 && !lossless;
         for (int y = 0; y < h; y++)
@@ -1999,7 +2230,8 @@ public class AvifDecoder : UdonSharpBehaviour
             for (int x = 0; x < w; x++)
             {
                 int i = y*tw+x, u = north[x+2], pred = dc;
-                if (useFilter) pred = cflPixels[i];
+                if (usePalette) pred = paletteColors[8*plane + paletteMap[mapOrigin+64*y+x]];
+                else if (useFilter) pred = cflPixels[i];
                 else if (angle == 90) pred = u;
                 else if (angle == 180) pred = v;
                 else if (angle > 0 && angle < 90)
@@ -2032,15 +2264,20 @@ public class AvifDecoder : UdonSharpBehaviour
                 samples[dst+x] = (byte)Mathf.Clamp(pred+residual[constant ? 0 : i],0,255);
             }
         }
+        // One RGBA8 cell per 4x4. R holds skip/CDEF and the segment ID. G stores
+        // smooth context and vertical level. Each dimension fits five bits in
+        // 4-pixel units, leaving three bits per channel for the horizontal level.
+        int index = cdefBits == 0 ? 0 : cdefIndices[(by / 64) * 32 + bx / 64];
+        int levelX = BlockLevel(plane == 0 ? 0 : plane + 1);
+        int levelY = plane == 0 ? BlockLevel(1) : levelX;
         for (int y = 0; y < h; y += 4)
             for (int x = 0; x < w; x += 4)
             {
                 int cell = Cell(px+x,py+y);
-                int index = cdefBits == 0 ? 0 : cdefIndices[(by / 64) * 32 + bx / 64];
-                boundaries[cell] = (byte)(skipped ? 1 : 2 + 4 * index);
-                boundaries[cell+1] = (byte)(modeId >= 9 && modeId <= 11 ? 1 : 0);
-                boundaries[cell+2] = (byte)tw;
-                boundaries[cell+3] = (byte)th;
+                boundaries[cell] = (byte)((segment << 5) | (skipped ? 1 : 2 + 4 * index));
+                boundaries[cell+1] = (byte)((levelX << 1) | (modeId >= 9 && modeId <= 11 ? 1 : 0));
+                boundaries[cell+2] = (byte)((tw >> 2) | ((levelY & 7) << 5));
+                boundaries[cell+3] = (byte)((th >> 2) | ((levelY >> 3) << 5));
             }
     }
 
@@ -2068,7 +2305,6 @@ public class AvifDecoder : UdonSharpBehaviour
         enhanced = CodecBuffers.Surface(enhanced, stride, rows, RenderTextureFormat.R8);
         mode = CodecBuffers.Surface(mode, blockColumns, blockRows, RenderTextureFormat.ARGB32);
         material.SetTexture("_IntraBlocks", intraBlocks);
-        material.SetVector("_Levels", new Vector4(filterLevels[0], filterLevels[1], filterLevels[2], filterLevels[3]));
         material.SetVector("_FilterParams", new Vector4(loopSharpness, damping, restoreType[0] == 0 ? 0 : unitSize[0],
                                                        (restoreType[1] | restoreType[2]) == 0 ? 0 : unitSize[1]));
         for (int i = 0; i < 4; i++)

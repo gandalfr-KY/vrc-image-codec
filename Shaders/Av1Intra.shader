@@ -544,12 +544,14 @@ int filteredLuma(int2 pixel,int block,int local){
   }
   // Each filter pass uses the same vertically stacked 8-bit planes as the Udon staging buffer.
   Texture2D<float4> _IntraBlocks, _Deblocked, _CdefOutput, _UnitParams, _Filtered;
-  float4 _Levels, _FilterParams, _Strengths0, _Strengths1, _Strengths2, _Strengths3;
+  float4 _FilterParams, _Strengths0, _Strengths1, _Strengths2, _Strengths3;
   int _Axis;
   int2 planeShift(int plane){return plane==0?int2(0,0):(int2)_IntraSize.zw;}
   int2 packedPoint(int2 p,int plane){return p+int2(0,plane*(int)_IntraSize.y);}
   int4 blockInfo(int2 p,int plane){
-   return (int4)round(255*_IntraBlocks.Load(int3(packedPoint(p,plane)>>2,0)));
+   int4 b=(int4)round(255*_IntraBlocks.Load(int3(packedPoint(p,plane)>>2,0)));
+   int level=_Axis==0?b.g>>1:(b.b>>5)|((b.a>>5)<<3);
+   return int4(b.r&31,level,(b.ba&31)<<2);
   }
   bool unpackPoint(int2 a,out int plane,out int2 p,out int2 size){
    plane=a.y/(int)_IntraSize.y;
@@ -565,15 +567,16 @@ int filteredLuma(int2 pixel,int block,int local){
   }
   int deblock(int2 p,int plane,int2 size){
    int value=edgeSample(p,plane);
-   int level=(int)_Levels[plane==0?_Axis:plane+1];
-   if(level==0)return value;
    int2 axis=_Axis==0?int2(1,0):int2(0,1);
    int span=blockInfo(p,plane)[_Axis+2];
    int off=p[_Axis]&(span-1);
    if(off>=span/2)off-=span;
    int2 q=p-axis*off;
    if(q[_Axis]<=0||q[_Axis]>=size[_Axis]||off< -6||off>5)return value;
-   int n=min(blockInfo(q-axis,plane)[_Axis+2],blockInfo(q,plane)[_Axis+2]);
+   int4 before=blockInfo(q-axis,plane),after=blockInfo(q,plane);
+   int level=after.g!=0?after.g:before.g;
+   if(level==0)return value;
+   int n=min(before[_Axis+2],after[_Axis+2]);
    int radius=n<=4?1:plane!=0?2:n<=8?3:6;
    int sharp=(int)_FilterParams.x;
    int lim=sharp==0?level:max(1,min(9-sharp,level>>(sharp>4?2:1)));
