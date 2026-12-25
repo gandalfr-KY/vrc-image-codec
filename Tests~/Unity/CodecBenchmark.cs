@@ -24,9 +24,10 @@ public class CodecBenchmark : MonoBehaviour
         public string id, codec, image, sampling, error;
         public int width, height, quality, bytes, encodeFrames, decodeFrames;
         public double encodeSeconds, decodeSeconds;
+        public double maxEncodeFrameMs, maxDecodeFrameMs;
     }
     int job, phase, firstFrame, oldFrameRate, oldVsync;
-    double startedAt, previousFrame;
+    double startedAt, previousFrame, lastSample;
     bool oldRunInBackground;
     Texture2D source;
     Measurement measurement;
@@ -66,7 +67,7 @@ public class CodecBenchmark : MonoBehaviour
         measurement.id = Image + "-" + width + "x" + height + "-" + measurement.codec + "-" +
                          measurement.sampling + "-q" + Quality;
         encoders[Codec].SetProgramVariable("quality", Quality);
-        startedAt = Time.realtimeSinceStartupAsDouble;
+        startedAt = lastSample = Time.realtimeSinceStartupAsDouble;
         firstFrame = Time.frameCount;
         phase = 1;
         encoders[Codec].SendCustomEvent("BeginEncoding");
@@ -108,10 +109,15 @@ public class CodecBenchmark : MonoBehaviour
             Begin();
             return;
         }
-        if (Time.realtimeSinceStartupAsDouble - startedAt > 180)
+        // Wall-clock frame intervals within each phase, including pacing and GPU waits.
+        double now = Time.realtimeSinceStartupAsDouble;
+        double frameMs = (now - lastSample) * 1000;
+        lastSample = now;
+        if (now - startedAt > 180)
             throw new TimeoutException(measurement.id + ", phase " + phase);
         if (phase == 1)
         {
+            measurement.maxEncodeFrameMs = Math.Max(measurement.maxEncodeFrameMs, frameMs);
             if ((bool)encoders[Codec].GetProgramVariable("busy")) return;
             measurement.encodeSeconds = Time.realtimeSinceStartupAsDouble - startedAt;
             measurement.encodeFrames = Time.frameCount - firstFrame;
@@ -127,13 +133,14 @@ public class CodecBenchmark : MonoBehaviour
             File.WriteAllBytes(Path.Combine(directory, measurement.id + (Codec == 0 ? ".avif" : ".jpg")),
                                bytes);
             decoders[Codec].SetProgramVariable(Codec == 0 ? "inputAvif" : "inputJpeg", bytes);
-            startedAt = Time.realtimeSinceStartupAsDouble;
+            startedAt = lastSample = Time.realtimeSinceStartupAsDouble;
             firstFrame = Time.frameCount;
             phase = 2;
             decoders[Codec].SendCustomEvent("BeginDecoding");
             return;
         }
         if (phase != 2) return;
+        measurement.maxDecodeFrameMs = Math.Max(measurement.maxDecodeFrameMs, frameMs);
         if ((bool)decoders[Codec].GetProgramVariable("busy")) return;
         measurement.decodeSeconds = Time.realtimeSinceStartupAsDouble - startedAt;
         measurement.decodeFrames = Time.frameCount - firstFrame;
