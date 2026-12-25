@@ -63,7 +63,7 @@ public class AvifGpuTransform : UdonSharpBehaviour
             !optimizedTexture || !candidateTexture || !chromaCandidateTexture || !chromaModeTexture ||
             !predictionCostTexture || !predictionShortlistTexture || (!subsampleChroma && !chromaTexture) ||
             width < 16 || height < 16 || width > 1920 || height > 1920 || width * height > 2073600 ||
-            width % 8 != 0 || height % 8 != 0 || inputTexture.width != width ||
+            inputTexture.width != width ||
             inputTexture.height != height || quantDc <= 0 || quantAc <= 0 || diagonalsPerFrame < 1 ||
             diagonalsPerFrame > 16)
         {
@@ -88,14 +88,15 @@ public class AvifGpuTransform : UdonSharpBehaviour
             chromaTexture = subsampleChroma ? null : CodecBuffers.AllocateLike(chromaTexture);
             ownsResources = true;
         }
-        int columns = width / 8, rows = height / 8;
+        int columns = (width + 7) / 8, rows = (height + 7) / 8;
         startedAt = Time.realtimeSinceStartup;
         elapsedSeconds = submitCpuSeconds = maxStepMs = 0;
         if (!subsampleChroma) VRCGraphics.Blit(Texture2D.blackTexture, chromaModeTexture);
         diagonal = 0;
         diagonals = columns + 2 * rows - 2;
         material.SetInt("_Chroma444", subsampleChroma ? 0 : 1);
-        material.SetVector("_PhotoSize", new Vector4(width, height, columns, rows));
+        material.SetVector("_PhotoSize", new Vector4(columns * 8, rows * 8, columns, rows));
+        material.SetVector("_SourceSize", new Vector4(width, height, 0, 0));
         material.SetVector("_AtlasSize", new Vector4(quantizedTexture.width, quantizedTexture.height, 0, 0));
         material.SetVector("_PackedSize", new Vector4(packedTexture.width, packedTexture.height, 0, 0));
         material.SetInt("_QuantDc", quantDc);

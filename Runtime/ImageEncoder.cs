@@ -61,14 +61,15 @@ public class ImageEncoder : UdonSharpBehaviour
         if (!source) return "Assign an input RenderTexture.";
         if (source.width < 16 || source.height < 16)
             return "Set both dimensions of the input RenderTexture to at least 16 pixels.";
-        if (source.width % 8 != 0 || source.height % 8 != 0)
+        if (format == ImageEncodingFormat.JPEG && (source.width % 8 != 0 || source.height % 8 != 0))
             return "Set both dimensions of the input RenderTexture to multiples of 8.";
         if (quality < 1 || quality > 100) return "Quality must be between 1 and 100.";
         if (width < 16 || height < 16 || width > MaximumDimension || height > MaximumDimension ||
             width * height > MaximumPixels)
             return "Resolution must be at least 16 pixels per side, at most 1920 pixels per side, " +
                    "and at most 2,073,600 pixels in total.";
-        if (width % 8 != 0 || height % 8 != 0) return "Set both output dimensions to multiples of 8.";
+        if (format == ImageEncodingFormat.JPEG && (width % 8 != 0 || height % 8 != 0))
+            return "Set both output dimensions to multiples of 8.";
         if (format != ImageEncodingFormat.AVIF && format != ImageEncodingFormat.JPEG)
             return "Choose AVIF or JPEG.";
         if ((long)width * source.height != (long)height * source.width)

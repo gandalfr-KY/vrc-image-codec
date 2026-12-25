@@ -53,7 +53,7 @@ public static class AvifEncoderSetup
     }
     public static bool ValidDimensions(int w, int h)
     {
-        return w >= 16 && h >= 16 && w <= 1920 && h <= 1920 && w % 8 == 0 && h % 8 == 0 && w * h <= 2073600;
+        return w >= 16 && h >= 16 && w <= 1920 && h <= 1920 && w * h <= 2073600;
     }
     public static void Configure(AvifDecoder decoder, AvifProcessingLoad load = AvifProcessingLoad.Normal)
     {
@@ -117,7 +117,8 @@ public static class AvifEncoderSetup
         ConfigureRateCosts(gpu.material, directory);
         gpu.materialSource =
             CodecMaterialSetup.Configure(gpu.materialSource, gpu.transform, new[] { gpu.material });
-        int columns = w / 8, rows = h / 8;
+        // AV1 codes a whole 8x8 grid even when the last samples are outside the image.
+        int columns = (w + 7) / 8, rows = (h + 7) / 8;
         gpu.optimizedTexture = Texture(directory, "Optimized coefficients", columns * 16, rows, false,
                                        gpu.optimizedTexture, true);
         gpu.candidateTexture = Texture(directory, "Transform candidates", columns * 40, rows, false,
@@ -130,24 +131,24 @@ public static class AvifEncoderSetup
         gpu.predictionShortlistTexture =
             Texture(directory, "Prediction predictionShortlistTexture", columns * 2, rows, false,
                     gpu.predictionShortlistTexture, true);
-        gpu.modeTexture = Texture(directory, "Prediction modes", w / 8, h / 8, false, gpu.modeTexture);
-        gpu.cflTexture = Texture(directory, "Chroma prediction", w / 8, h / 8, false, gpu.cflTexture);
+        gpu.modeTexture = Texture(directory, "Prediction modes", columns, rows, false, gpu.modeTexture);
+        gpu.cflTexture = Texture(directory, "Chroma prediction", columns, rows, false, gpu.cflTexture);
         if (!subsampleChroma)
             gpu.chromaTexture =
                 Texture(directory, "Chroma 444 scratch", columns * 32, rows, false, gpu.chromaTexture, true);
-        gpu.quantizedTexture = Texture(directory, "Quantized coefficients", w,
-                                       h / 8 * (subsampleChroma ? 12 : 24), false, gpu.quantizedTexture);
+        gpu.quantizedTexture = Texture(directory, "Quantized coefficients", columns * 8,
+                                       rows * (subsampleChroma ? 12 : 24), false, gpu.quantizedTexture);
         gpu.reconstructionTexture =
-            Texture(directory, "Reconstruction", w, h / 8 * (subsampleChroma ? 12 : 24), false,
+            Texture(directory, "Reconstruction", columns * 8, rows * (subsampleChroma ? 12 : 24), false,
                     gpu.reconstructionTexture);
-        gpu.filteredTexture = Texture(directory, "Filtered reconstruction", w,
-                                      h / 8 * (subsampleChroma ? 12 : 24), false, gpu.filteredTexture);
+        gpu.filteredTexture = Texture(directory, "Filtered reconstruction", columns * 8,
+                                      rows * (subsampleChroma ? 12 : 24), false, gpu.filteredTexture);
         gpu.packedTexture =
             Texture(directory, "Coefficients", 512,
-                    (w / 8 * (h / 8) * (subsampleChroma ? 99 : 195) + 511) / 512, false, gpu.packedTexture);
+                    (columns * rows * (subsampleChroma ? 99 : 195) + 511) / 512, false, gpu.packedTexture);
         gpu.inputTexture = Texture(directory, "Capture", w, h, true, gpu.inputTexture);
-        gpu.sourceYuvTexture = Texture(directory, "Cached source YUV", w, h * (subsampleChroma ? 3 : 4) / 2,
-                                       false, gpu.sourceYuvTexture);
+        gpu.sourceYuvTexture = Texture(directory, "Cached source YUV", columns * 8,
+                                       rows * (subsampleChroma ? 12 : 16), false, gpu.sourceYuvTexture);
         if (!encoder.gpuEntropy)
         {
             encoder.gpuEntropy = encoder.GetComponent<AvifGpuEntropy>();

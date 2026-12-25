@@ -58,7 +58,8 @@ public class AvifGpuEntropy : UdonSharpBehaviour
         complete = false;
         error = "";
         result = null;
-        int cols = width / 8, rows = height / 8, blocks = ((cols + 7) / 8) * ((rows + 7) / 8) * 64;
+        int cols = (width + 7) / 8, rows = (height + 7) / 8;
+        int blocks = ((cols + 7) / 8) * ((rows + 7) / 8) * 64;
         prefixA = CodecBuffers.Surface(prefixA, 1024, (blocks + 1023) / 1024, RenderTextureFormat.RFloat);
         prefixB = CodecBuffers.Surface(prefixB, 1024, prefixA.height, RenderTextureFormat.RFloat);
         countTexture = CodecBuffers.Surface(countTexture, 1, 1, RenderTextureFormat.ARGB32);

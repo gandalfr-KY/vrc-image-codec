@@ -62,6 +62,17 @@ public class AvifContainerTemplate
             headerBits++;
         }
     }
+    // AV1 Annex A, Main tier. Use the same level for av1C and operating point 0.
+    private int LevelIndex()
+    {
+        int pixels = width * height;
+        if (pixels <= 147456 && width <= 2048 && height <= 1152) return 0;
+        if (pixels <= 278784 && width <= 2816 && height <= 1584) return 1;
+        if (pixels <= 665856 && width <= 4352 && height <= 2448) return 4;
+        if (pixels <= 1065024 && width <= 5504 && height <= 3096) return 5;
+        return 8; // The setup limit fits level 4.0.
+    }
+
     private byte[] SequenceHeader()
     {
         header = new List<byte>();
@@ -69,7 +80,7 @@ public class AvifContainerTemplate
         WriteHeaderBits(subsampleChroma ? 0 : 1, 3);
         WriteHeaderBits(1, 1);
         WriteHeaderBits(1, 1);
-        WriteHeaderBits(width * height > 665856 ? 8 : 4, 5);
+        WriteHeaderBits(LevelIndex(), 5);
         WriteHeaderBits(15, 4);
         WriteHeaderBits(15, 4);
         WriteHeaderBits(width - 1, 16);
@@ -219,7 +230,7 @@ public class AvifContainerTemplate
         EndBox(pixels);
         int config = BeginBox("av1C");
         WriteByte(0x81);
-        WriteByte((subsampleChroma ? 0 : 32) | (width * height > 665856 ? 8 : 4));
+        WriteByte((subsampleChroma ? 0 : 32) | (LevelIndex()));
         WriteByte(subsampleChroma ? 12 : 0);
         WriteByte(0);
         EndBox(config);

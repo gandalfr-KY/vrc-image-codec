@@ -22,19 +22,24 @@ public static class ImageEncoderSetup
         EditorSceneManager.MarkSceneDirty(root.scene);
     }
 
-    public static string InputError(RenderTexture input)
+    public static string InputError(RenderTexture input) => InputError(input, ImageEncodingFormat.JPEG);
+
+    public static string InputError(RenderTexture input, ImageEncodingFormat format)
     {
         if (!input) return "";
         if (input.width < 16 || input.height < 16)
             return "Set both dimensions of the input RenderTexture to at least 16 pixels.";
-        if (input.width % 8 != 0 || input.height % 8 != 0)
+        if (format == ImageEncodingFormat.JPEG && (input.width % 8 != 0 || input.height % 8 != 0))
             return "Set both dimensions of the input RenderTexture to multiples of 8.";
         return "";
     }
 
-    public static Vector2Int[] Resolutions(RenderTexture input)
+    public static Vector2Int[] Resolutions(RenderTexture input) =>
+        Resolutions(input, ImageEncodingFormat.JPEG);
+
+    public static Vector2Int[] Resolutions(RenderTexture input, ImageEncodingFormat format)
     {
-        if (!input || InputError(input) != "") return new Vector2Int[0];
+        if (!input || InputError(input, format) != "") return new Vector2Int[0];
         int a = input.width, b = input.height;
         while (b != 0)
         {
@@ -42,9 +47,9 @@ public static class ImageEncoderSetup
             a = b;
             b = remainder;
         }
-        // Both formats use the same authoring grid while preserving the input ratio exactly.
-        int unitWidth = input.width / a * 8;
-        int unitHeight = input.height / a * 8;
+        int step = format == ImageEncodingFormat.AVIF ? 1 : 8;
+        int unitWidth = input.width / a * step;
+        int unitHeight = input.height / a * step;
         int limit = Mathf.Min(
             Mathf.Min(input.width / unitWidth, input.height / unitHeight),
             Mathf.Min(ImageEncoder.MaximumDimension / unitWidth, ImageEncoder.MaximumDimension / unitHeight));
