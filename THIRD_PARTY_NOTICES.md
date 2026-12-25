@@ -17,7 +17,9 @@ The upstream project describes itself as a proof of concept; this release makes
 no claim to match production encoders in compression efficiency or AV1 coverage.
 
 The range decoder (`aom_dsp/entdec.c`), intra predictors, chroma-from-luma arithmetic, probability adaptation,
-ADST/DCT transforms, CDEF, PSNR coefficient trellis decisions and
+ADST/DCT/WHT transforms, partition and coefficient contexts, palette decoding,
+inverse quantization matrices, segmentation, deblocking, CDEF, Wiener and self-guided restoration,
+PSNR coefficient trellis decisions and
 default-CDF-derived rate-cost tables also derive from the AOM AV1 reference
 implementation (https://aomedia.googlesource.com/aom/), pinned at libaom 3.14.1,
 commit `03087864cf4bea6abb0d28f95cf7843511413d8f`.
