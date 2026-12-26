@@ -24,6 +24,7 @@ public class AvifEncoder : UdonSharpBehaviour
     [HideInInspector]
     public float progress, elapsedSeconds, cpuSeconds, maxStepMs, lastWorkTime;
     private float startedAt;
+    private const int TransformStage = 0, EntropyStage = 1;
     private int stage, quantizerIndex;
     private int[] dcQuant = AvifQuantization.CreateDcQuant();
     private int[] acQuant = AvifQuantization.CreateAcQuant();
@@ -51,8 +52,6 @@ public class AvifEncoder : UdonSharpBehaviour
         gpuTransform.height = height;
         gpuTransform.quantDc = dcQuant[quantizerIndex];
         gpuTransform.quantAc = acQuant[quantizerIndex];
-        gpuTransform.material.SetInt("_QuantUvDc", dcQuant[Mathf.Clamp(quantizerIndex - 16, 0, 255)]);
-        gpuTransform.material.SetInt("_QuantUvAc", acQuant[Mathf.Clamp(quantizerIndex - 16, 0, 255)]);
         startedAt = lastWorkTime = Time.realtimeSinceStartup;
         elapsedSeconds = cpuSeconds = maxStepMs = 0;
         gpuTransform.BeginTransform();
@@ -61,8 +60,12 @@ public class AvifEncoder : UdonSharpBehaviour
             error = gpuTransform.error;
             return;
         }
+        // BeginTransform has acquired this instance's material. Never modify the shared template.
+        int uvIndex = Mathf.Max(0, quantizerIndex - 16);
+        gpuTransform.material.SetInt("_QuantUvDc", dcQuant[uvIndex]);
+        gpuTransform.material.SetInt("_QuantUvAc", acQuant[uvIndex]);
         busy = true;
-        stage = 0;
+        stage = TransformStage;
     }
 
     public void CancelEncoding()
@@ -85,10 +88,10 @@ public class AvifEncoder : UdonSharpBehaviour
         if (!busy) return;
         lastWorkTime = Time.realtimeSinceStartup;
         elapsedSeconds = lastWorkTime - startedAt;
-        if (stage == 0 && gpuTransform.busy) return;
-        if (stage == 1 && gpuEntropy.busy) return;
+        if (stage == TransformStage && gpuTransform.busy) return;
+        if (stage == EntropyStage && gpuEntropy.busy) return;
         float before = Time.realtimeSinceStartup;
-        if (stage == 0)
+        if (stage == TransformStage)
         {
             if (!gpuTransform.complete)
             {
@@ -96,7 +99,7 @@ public class AvifEncoder : UdonSharpBehaviour
                 return;
             }
             gpuEntropy.BeginEncoding(gpuTransform.packedTexture, quantizerIndex);
-            stage = 1;
+            stage = EntropyStage;
             progress = .8f;
             float work = Time.realtimeSinceStartup - before;
             cpuSeconds += work;

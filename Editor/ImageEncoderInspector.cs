@@ -28,7 +28,8 @@ public class ImageEncoderInspector : UnityEditor.Editor
                                                        new[] { "4:2:0", "4:4:4" }) == 0;
             var input = serializedObject.FindProperty("inputTexture");
             EditorGUILayout.PropertyField(input, new GUIContent("Input RenderTexture"));
-            resolutionError = DrawResolution(input.objectReferenceValue as RenderTexture);
+            resolutionError = DrawResolution(input.objectReferenceValue as RenderTexture,
+                                             (ImageEncodingFormat)format.enumValueIndex);
             var quality = serializedObject.FindProperty("quality");
             quality.intValue = EditorGUILayout.IntSlider("Quality", quality.intValue, 1, 100);
         }
@@ -53,7 +54,7 @@ public class ImageEncoderInspector : UnityEditor.Editor
         }
         if (encoder.LastError != "") EditorGUILayout.HelpBox(encoder.LastError, MessageType.Error);
     }
-    private string DrawResolution(RenderTexture input)
+    private string DrawResolution(RenderTexture input, ImageEncodingFormat format)
     {
         var width = serializedObject.FindProperty("width");
         var height = serializedObject.FindProperty("height");
@@ -62,11 +63,11 @@ public class ImageEncoderInspector : UnityEditor.Editor
             EditorGUILayout.LabelField("Resolution", width.intValue + " × " + height.intValue);
             return "";
         }
-        var sizes = ImageEncoderSetup.Resolutions(input);
+        var sizes = ImageEncoderSetup.Resolutions(input, format);
         if (sizes.Length == 0)
         {
             EditorGUILayout.LabelField("Resolution", input ? "No compatible size" : "Assign an input first");
-            string inputError = ImageEncoderSetup.InputError(input);
+            string inputError = ImageEncoderSetup.InputError(input, format);
             if (inputError != "") return inputError;
             return input ? "No supported resolution keeps this aspect ratio. Use an input RenderTexture " +
                                "with a standard aspect ratio, such as 16:9, 4:3 or 1:1."

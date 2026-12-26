@@ -22,7 +22,13 @@ float CoefficientRateWeight(int plane){
 int _QuantUvDc,_QuantUvAc;
 int StepBase(int plane,int local){return plane==0?(local==0?_QuantDc:_QuantAc):(local==0?_QuantUvDc:_QuantUvAc);}
 
-int QuantAt(int value,int plane,int local){int q=StepBase(plane,local);if(abs(value)*32<q*16)return 0;int a=(int)floor((min(abs(value)+q/2,32767)*32.*floor(65536./q))/2097152.);return value<0?-a:a;}
+// All transforms use the same half-step threshold and Q16 reciprocal.
+int QuantAt(int value,int plane,int local){
+ int q=StepBase(plane,local);
+ if(2*abs(value)<q)return 0;
+ int a=(int)floor(min(abs(value)+q/2,32767)*floor(65536./q)/65536.);
+ return value<0?-a:a;
+}
 
 // Fixed still-image coefficient RDO. AV1 frozen native costs; float decisions.
 // Unlike the prior IQ-sharpness experiment, single coefficients may become zero.
@@ -45,9 +51,8 @@ int RdoCoeffCost(int ci,int si,int end,int q,int levels[144]){
 }
 int RdoEobCost(int eob){
  if(eob==0)return AomCost(1);
- int token=1,start=1,bits=0;
- if(eob>=2){token=2;start=2;}
- if(eob>=3){token=3;start=3;bits=1;int limit=4;[loop]while(eob>limit){token++;start=limit+1;bits++;limit<<=1;}}
+ int token=eob==1?1:firstbithigh((uint)(eob-1))+2;
+ int bits=max(token-2,0),start=(1<<bits)+1;
  int cost=AomCost(0)+AomEobCost(token-1);
  if(bits>0)cost+=AomCost(374+(token-3)*2+(((eob-start)>>(bits-1))&1))+512*(bits-1);
  return cost;
@@ -57,7 +62,6 @@ int LumaCoefficientRate(int q[64],int end,int levels[144]){
  [loop]for(int k=0;k<end;k++){int ci=Aom_scan[k];rate+=RdoCoeffCost(ci,k,end,q[ci],levels);}
  return rate;
 }
-int LumaQuant(int value,int local,int tx){if(tx!=4)return QuantAt(value,0,local);int q=StepBase(0,local);if(abs(value)<(q+1)/2)return 0;int a=(int)floor((min(abs(value)+q/2,32767)*floor(65536./q))/65536.);return value<0?-a:a;}
 int PredictionRate(int code,int2 xy);
 // Copyright (c) 2021, Alliance for Open Media. All rights reserved.
 // BSD-2-Clause + AOM Patent License 1.0, see ThirdParty/AV1/AOM-LICENSE and PATENTS.
@@ -69,7 +73,7 @@ float OptimizeRdo(int transformed[64],int mode,int txType,int2 xy,out int optimi
  int q[64],t[64],levels[144],nz[3];int end=0;
  [loop]for(int k=0;k<144;k++)levels[k]=0;
  [loop]for(int k=0;k<64;k++){
-  int rm=(k&7)*8+(k>>3);t[k]=transformed[rm];q[k]=LumaQuant(t[k],rm,txType);
+  int rm=(k&7)*8+(k>>3);t[k]=transformed[rm];q[k]=QuantAt(t[k],0,rm);
   levels[k+((k>>3)<<2)]=min(abs(q[k]),127);
  }
  [loop]for(int k=0;k<64;k++)if(q[Aom_scan[k]]!=0)end=k+1;

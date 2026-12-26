@@ -18,9 +18,10 @@ RenderTexture → ImageEncoder → byte[] → ImageDecoder → RenderTexture
 
 - **要件：** Unity 2022.3 / VRChat Worlds SDK 3.10.5以降（UdonSharp必須）。
 - **プラットフォーム：** PC専用、Shader Model 5.0。Direct3D 11で検証済みです。Quest・モバイルは非対応で、他のGraphics APIは未検証です。
-- **形式：** AVIF / JPEG、8-bit SDR、4:2:0または4:4:4の静止画。
-- **解像度：** 幅・高さがそれぞれ16〜1920ピクセル、8の倍数、合計2,073,600ピクセル以下。縦長画像も使えます。これは本ライブラリ独自の制限で、現在の公開版は4K非対応です。
-- **デコーダーの制約：** 本ライブラリで生成したデータの復元専用です。外部ソフトで作成した任意のAVIF・JPEG、アニメーション、HDR、アルファ、Progressive JPEGには対応していません。
+- **出力形式：** AVIF / JPEG、8-bit SDR、4:2:0 または 4:4:4 の静止画。
+- **解像度：** 出力は各辺 16〜1920 ピクセル、合計 2,073,600 ピクセル以下です。AVIF は 321×181 のような奇数サイズにも対応します。JPEG は各辺が 8 の倍数である必要があります。
+- **AVIF の復号：** 本ライブラリの出力は GPU で高速に復号します。外部の 8-bit SDR 静止画は、モノクロ、4:2:0、4:2:2、4:4:4、分割タイル、グリッド、回転・反転・切り抜きに対応する範囲で復号できます。外部画像は Udon での処理が多く、数秒以上かかることがあります。既存のデコーダーは更新時に Editor で再設定し、復号テーブルを追加してください。
+- **制限：** アニメーション、HDR、アルファ合成、IntraBC、超解像、フィルムグレインには対応していません。JPEG の復号は引き続き本ライブラリの出力専用です。[対応範囲の詳細](Documentation/Implementation.md#avif-coverage)と[外部画像の検証結果](Tests~/AVIF-interoperability.md)を参照してください。
 
 生成したファイルは、その形式に対応した一般的な画像ビューアーでも開けます。
 
@@ -44,7 +45,7 @@ Playモードに入る前に設定してください。
 | Resolution | 入力画像の縦横比を保つ出力サイズ |
 | Quality | 1〜100、初期値60。高くすると通常は画質とデータ量が上がります |
 
-入力の幅・高さも、それぞれ16以上、8の倍数にしてください。Resolutionには、縦横比を保ち、入力サイズと対応上限を超えない候補だけが表示されます。切り抜きや引き伸ばしは行いません。候補が一つしか出ない場合は、16:9・4:3・1:1などの比率で、より大きな入力を用意してください。
+入力は幅・高さともに 16 ピクセル以上にしてください。JPEG の場合は各辺を 8 の倍数にしてください。Resolutionには、縦横比を保ち、入力サイズと対応上限を超えない候補だけが表示されます。切り抜きや引き伸ばしは行いません。候補が一つしか出ない場合は、16:9・4:3・1:1などの比率で、より大きな入力を用意してください。
 
 Decoderは形式・解像度・サンプリングを画像データから読み取るため、これらの設定は不要です。AVIFとJPEGでは、Qualityが同じ数値でも画質は同じになりません。
 
@@ -203,9 +204,10 @@ Implement capturing, display, networking, storage, encryption, and URL generatio
 
 - **Environment:** Unity 2022.3 / VRChat Worlds SDK 3.10.5+ with UdonSharp.
 - **Platform:** PC, Shader Model 5.0. Tested on Direct3D 11. Quest and mobile are unsupported; other graphics APIs are untested.
-- **Formats:** AVIF / JPEG, 8-bit SDR, 4:2:0 or 4:4:4 still images.
-- **Resolution:** Each dimension must be 16–1920 pixels and a multiple of 8, with at most 2,073,600 pixels in total. Portrait images are supported. This is a library-specific limit; the current release does not support 4K.
-- **Decoder scope:** Only the profiles produced by this library are supported. Arbitrary external AVIF/JPEG files, animation, HDR, alpha, and Progressive JPEG are unsupported.
+- **Encoding** supports 8-bit SDR AVIF and JPEG still images in 4:2:0 or 4:4:4.
+- **Output dimensions** are 16–1920 pixels per side and at most 2,073,600 pixels total. AVIF accepts odd sizes such as 321×181. JPEG requires multiples of eight.
+- **AVIF decoding** uses the GPU fast path for this encoder's output. The external path supports a subset of 8-bit SDR key frames, including monochrome, 4:2:0, 4:2:2, 4:4:4, AV1 tiles, image grids, rotation, mirroring and cropping. Udon reconstructs these images over many frames. Even small external images can take seconds. Reconfigure existing decoders in the Editor once to install the extra tables.
+- **Limits** include animation, HDR, alpha compositing, IntraBC, super-resolution and film grain. JPEG decoding remains limited to this library's output. See the [AVIF feature matrix](Documentation/Implementation.md#avif-coverage) and [external test results](Tests~/AVIF-interoperability.md) for the exact scope, pixel tolerances and timings.
 
 Encoded files can also be opened in standard viewers that support their format.
 
@@ -229,7 +231,7 @@ Configure these before entering Play mode.
 | Resolution | Output size preserving the input aspect ratio |
 | Quality | 1–100, default 60. Higher values generally increase quality and file size |
 
-Input dimensions must also be at least 16 and multiples of 8. Resolution offers only sizes that preserve the aspect ratio and do not exceed the input size or supported limits. No cropping or stretching is performed. If only one option appears, use a larger input with a standard ratio such as 16:9, 4:3, or 1:1.
+Each input dimension must be at least 16. JPEG inputs also require multiples of eight. Resolution offers only sizes that preserve the aspect ratio and do not exceed the input size or supported limits. No cropping or stretching is performed. If only one option appears, use a larger input with a standard ratio such as 16:9, 4:3, or 1:1.
 
 The decoder reads format, resolution, and sampling from the encoded data. No corresponding settings are needed. Equal Quality values in AVIF and JPEG do not mean equal visual quality.
 
